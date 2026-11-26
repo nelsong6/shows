@@ -14,6 +14,7 @@ mod audio_monitor;
 mod compositor;
 mod gl;
 mod info;
+mod logging;
 mod mpv;
 mod player;
 mod webserver;
@@ -137,21 +138,14 @@ fn database_publisher(
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    // Logging: dev → stderr (so `cargo run` shows it live); release → append
-    // to `%APPDATA%\shows\shows.log` (the same place the Python build wrote,
-    // so existing user-support muscle memory still finds it). Release has no
-    // console, so stderr would be dropped on the floor without this.
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if cfg!(not(debug_assertions))
-        && let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path())
-    {
-        builder.target(env_logger::Target::Pipe(Box::new(file)));
+    // Logging: the estate's log line (logging.rs). Dev → stderr, so `cargo run`
+    // shows it live; release → `%APPDATA%\shows\shows.log`, which log-ship
+    // sends to the NAS. Release has no console, so stderr would be dropped.
+    if cfg!(debug_assertions) {
+        logging::Log::stderr().install();
+    } else {
+        logging::Log::file(log_path()).install();
     }
-    builder.init();
     log_panics();
 
     // Single-instance guard. A second local copy would race the player + control
