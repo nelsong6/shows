@@ -14,7 +14,7 @@ if (-not $RepoRoot) {
 }
 $workspace = $RepoRoot
 $frontend = Join-Path $workspace 'frontend'
-$cache = if ($env:SHOWS_DEV_TARGET_DIR) { $env:SHOWS_DEV_TARGET_DIR } else { 'D:\build\shows\cargo' }
+$cache = if ($env:SHOWS_DEV_TARGET_DIR) { $env:SHOWS_DEV_TARGET_DIR } else { 'D:\agents\build\shows\cargo' }
 
 if ($Mode -eq 'ship') {
   & (Join-Path $PSScriptRoot 'publish-shows-channel.ps1') -Channel stable -RepoRoot $RepoRoot -WaitForRelease -InstallTargets @('local', $Target)

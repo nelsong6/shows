@@ -45,7 +45,7 @@ shell and starts it under the tracked Vite environment. Native previews start
 paused and use the real local engine/cache; the first media cache pass may take
 time. Use `ui` for menu work against a player whose files are already cached.
 
-Debug artifacts live in `D:\build\shows\cargo` across worktrees. Override with
+Debug artifacts live in `D:\agents\build\shows\cargo` across worktrees. Override with
 `SHOWS_DEV_TARGET_DIR`. Every local Cargo command uses four jobs. The command
 prints rebuild time; it never runs an optimized release build for a preview.
 
@@ -53,7 +53,7 @@ The ASCII preview orientation also has a hardware smoke test. From the repositor
 with the installed bundle's `libmpv-2.dll` on PATH, run:
 
 ```powershell
-cargo test --locked -j 4 --target-dir D:\build\shows\cargo -p shows-desktop gl::tests::preview_preserves_rendered_video_orientation -- --ignored
+cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-desktop gl::tests::preview_preserves_rendered_video_orientation -- --ignored
 ```
 
 It uses a hidden GPU surface and an isolated white-top/black-bottom image,

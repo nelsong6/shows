@@ -112,7 +112,7 @@ not need a Rust build, a local player, or another database. Native previews
 require Vite; debug builds do not embed frontend assets.
 `SHOWS_DIST_DIR` and the fixed-path release-copy smoke script are retired.
 
-Keep debug output warm across worktrees in `D:\build\shows\cargo` (override
+Keep debug output warm across worktrees in `D:\agents\build\shows\cargo` (override
 `SHOWS_DEV_TARGET_DIR`). Local Cargo builds use at most four jobs. Release
 compilation is not an edit-preview step on nelsonpc.
 
