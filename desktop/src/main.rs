@@ -148,6 +148,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     log_panics();
 
+    // `shows-desktop mark-watched <episode id>...` marks episodes watched without
+    // opening the player (SES-293: episodes watched on the phone). It runs before the
+    // single-instance guard, since the player may be open on this computer. Output
+    // reaches a caller that captures it; release has no console of its own.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("mark-watched") {
+        return mark_watched(&args[1..]);
+    }
+
     // Single-instance guard. A second local copy would race the player + control
     // server and silently drop watch updates; refuse and focus the running one.
     // (Kernel cleans up the mutex on process exit; no CloseHandle needed.)
@@ -175,10 +184,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let choice = Arc::new(PlaylistChoice::open(data_dir().join("playlist.txt")));
     // Every computer opens the NAS database directly. SQLite commit order is
     // authoritative; there is no independently-owned local database to merge.
-    let shared_db_path = std::env::var("SHOWS_SHARED_DB")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "S:\\shows.db".to_string());
+    let shared_db_path = shared_db_path();
     log::info!("opening authoritative database at {shared_db_path}");
     let replica = Arc::new(Replica::connect(&shared_db_path));
     let pending = Arc::new(PendingWatches::for_database(&data_dir(), &shared_db_path));
@@ -420,6 +426,36 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     compositor.run(); // message loop — blocks until the window closes
+    Ok(())
+}
+
+/// The NAS database every computer opens, or `SHOWS_SHARED_DB`'s.
+fn shared_db_path() -> String {
+    std::env::var("SHOWS_SHARED_DB")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "S:\\shows.db".to_string())
+}
+
+/// Marks the given episodes watched through the player's own advance (I2, I3) and
+/// says what it did. Fails, with a non-zero exit, when an ID matches no episode or
+/// the database can't be reached; IDs that matched are marked either way.
+fn mark_watched(ids: &[String]) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if ids.is_empty() {
+        return Err("usage: shows-desktop mark-watched <episode id>...".into());
+    }
+    let path = shared_db_path();
+    let replica = Replica::connect(&path);
+    let (marked, unknown) = replica.advance_episodes(ids)?;
+    log::info!(
+        "mark-watched: {marked} newly watched of {} asked, unknown {unknown:?}, database {path}",
+        ids.len()
+    );
+    let already = ids.len() - unknown.len() - marked;
+    println!("{marked} newly marked watched, {already} already watched");
+    if !unknown.is_empty() {
+        return Err(format!("no episode has these IDs: {}", unknown.join(", ")).into());
+    }
     Ok(())
 }
 

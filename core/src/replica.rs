@@ -431,6 +431,37 @@ impl Replica {
         self.advance_at(entries, &now())
     }
 
+    /// Marks episodes watched by their IDs alone, through [`Replica::advance_at`], so a
+    /// mark made outside the player (an episode watched on the phone) lands exactly
+    /// as one the player made: a history row, its show tombstoned if that emptied it,
+    /// and an already-watched episode left as it was (I3). Returns how many were newly
+    /// marked and the IDs no episode has.
+    pub fn advance_episodes(&self, episode_ids: &[String]) -> DbResult<(usize, Vec<String>)> {
+        let mut entries = Vec::new();
+        let mut unknown = Vec::new();
+        self.with_conn(|conn| {
+            // A retry after a dropped connection runs this again from the start.
+            entries.clear();
+            unknown.clear();
+            for eid in episode_ids {
+                let show: Option<String> = conn
+                    .query_row(
+                        "SELECT show_id FROM episodes WHERE id=?1",
+                        params![eid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match show {
+                    Some(sid) => entries.push((sid, eid.clone())),
+                    None => unknown.push(eid.clone()),
+                }
+            }
+            Ok(())
+        })?;
+        let (n, _) = self.advance_at(&entries, &now())?;
+        Ok((n, unknown))
+    }
+
     /// [`Replica::advance`] with the time the episodes were watched, which
     /// differs from now when a mark waited out an outage.
     pub fn advance_at(
@@ -1319,6 +1350,28 @@ mod tests {
             nr.iter().find(|o| o.show_id == "s1").unwrap().episode_id,
             "b"
         );
+    }
+
+    #[test]
+    fn advance_episodes_finds_each_show_and_skips_the_watched() {
+        let r = Replica::new(":memory:");
+        seed(&r);
+        let ids: Vec<String> = ["a", "c", "nope"].iter().map(|s| s.to_string()).collect();
+        let (n, unknown) = r.advance_episodes(&ids).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(unknown, ["nope"]);
+        let s1 = r.show("s1").unwrap().unwrap();
+        assert!(
+            s1.episodes
+                .iter()
+                .find(|e| e.id == "a")
+                .unwrap()
+                .watched_at
+                .is_some()
+        );
+        assert!(r.show("s2").unwrap().unwrap().removed_at.is_some());
+        let (again, _) = r.advance_episodes(&ids[..1]).unwrap();
+        assert_eq!(again, 0);
     }
 
     #[test]
