@@ -17,7 +17,7 @@ For the same set of `(show.id, first-unwatched relative_path, show.root_path)` t
 
 Mechanism: each candidate's sort key is
 
-```
+```text
 uint32(first 4 hex chars of SHA-256(UTF-8(root_path + "\" + relative_path)))
 ```
 
@@ -187,7 +187,7 @@ Adding anything here is a contract amendment — write a new section above first
 **Server** (`internal/api/metrics.go`) — the dumb origin only sees sync traffic now; the round/advance/defer counters left with the server-side round engine.
 
 | Metric | Type | What |
-|---|---|---|
+| --- | --- | --- |
 | `shows_request_duration_seconds` | histogram | HTTP request duration, per `(method, path, status)`. |
 | `shows_synced_records_total` | counter | Cumulative records (shows + episodes + history) accepted via `/sync`. |
 
