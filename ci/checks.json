@@ -1,0 +1,3 @@
+{
+  "distribution": {"run": ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", "scripts/test-desktop-distribution.ps1"], "platform": "windows"}
+}
