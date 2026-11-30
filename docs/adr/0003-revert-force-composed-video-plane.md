@@ -39,6 +39,7 @@ Remove the opacity effect entirely. The video visual hosts the swapchain with no
 DComp effect, as before ADR-0002. The video is fully opaque again.
 
 The monitor-flash investigation continues via observability (continuous PresentMon
+
 + app event log + a Ctrl+Alt+F marker + a resource monitor), not via a speculative
 rendering change. If a force-composed lever is ever needed for a *confirmed* cause,
 the invisible near-identity color-matrix variant (not constant opacity) is the
@@ -46,10 +47,10 @@ route — but only against evidence, and gated off for HDR.
 
 ## Consequences
 
-- Video is opaque; no background bleed-through.
-- The video may again be granted independent flip when eligible (e.g. unpinned,
++ Video is opaque; no background bleed-through.
++ The video may again be granted independent flip when eligible (e.g. unpinned,
   client-filling). That is acceptable: it is not the confirmed cause of the flash.
-- ADR-0002's SDR/HDR coupling caveat no longer applies (no effect to gate).
++ ADR-0002's SDR/HDR coupling caveat no longer applies (no effect to gate).
 
 ## Rejected alternative
 
