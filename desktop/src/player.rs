@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use shows_core::runner::{PlayerOps, PlayerShutdown, RoundEndTracker, StopFlag};
 
 use crate::mpv::{
-    Handle, MPV_END_FILE_REASON_EOF, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_SHUTDOWN,
-    MpvEventEndFile,
+    Handle, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE,
+    MPV_EVENT_FILE_LOADED, MPV_EVENT_SHUTDOWN, MpvEventEndFile,
 };
 
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -28,6 +28,7 @@ struct MpvEventProperty {
 
 type Cb = Box<dyn Fn() + Send + Sync>;
 type PosCb = Box<dyn Fn(usize) + Send + Sync>;
+type TimeCb = Box<dyn Fn(Option<f64>) + Send + Sync>;
 
 const PLAYBACK_OBSERVED_PROPERTIES: &[&str] = &[
     "time-pos",
@@ -49,6 +50,9 @@ struct Shared {
     round: RoundEndTracker,
     shutdown: bool,
     interrupted: bool,
+    /// The last `time-pos` mpv reported for the loaded file: where a file
+    /// that ends in an error was, since by its end-file mpv has unloaded it.
+    last_time_pos: Option<f64>,
 }
 
 pub struct Player {
@@ -56,6 +60,7 @@ pub struct Player {
     cv: Condvar,
     shared: Mutex<Shared>,
     on_natural_end: Mutex<Option<Cb>>,
+    on_file_error: Mutex<Option<TimeCb>>,
     on_file_loaded: Mutex<Option<PosCb>>,
     on_playback_change: Mutex<Option<Cb>>,
     on_pos: Mutex<Option<PosCb>>,
@@ -72,8 +77,10 @@ impl Player {
                 round: RoundEndTracker::default(),
                 shutdown: false,
                 interrupted: false,
+                last_time_pos: None,
             }),
             on_natural_end: Mutex::new(None),
+            on_file_error: Mutex::new(None),
             on_file_loaded: Mutex::new(None),
             on_playback_change: Mutex::new(None),
             on_pos: Mutex::new(None),
@@ -94,6 +101,11 @@ impl Player {
 
     pub fn set_on_natural_end(&self, f: Cb) {
         *self.on_natural_end.lock().unwrap() = Some(f);
+    }
+    /// Called when mpv ends a file with an error, with the last position it
+    /// reported for it.
+    pub fn set_on_file_error(&self, f: TimeCb) {
+        *self.on_file_error.lock().unwrap() = Some(f);
     }
     /// Called with the entry that loaded, read from mpv at the load.
     pub fn set_on_file_loaded(&self, f: PosCb) {
@@ -133,15 +145,24 @@ impl Player {
                     // watched. The round boundary is detected from playlist-pos
                     // -> -1 (below), not by counting end-file events, so a
                     // replayed entry (playlist-prev) never miscounts the round.
-                    let natural = unsafe {
+                    let reason = unsafe {
                         let d = (*ev).data as *const MpvEventEndFile;
-                        !d.is_null() && (*d).reason == MPV_END_FILE_REASON_EOF
+                        if d.is_null() { None } else { Some((*d).reason) }
                     };
-                    if natural && let Some(cb) = self.on_natural_end.lock().unwrap().as_ref() {
+                    if reason == Some(MPV_END_FILE_REASON_EOF)
+                        && let Some(cb) = self.on_natural_end.lock().unwrap().as_ref()
+                    {
                         cb();
+                    }
+                    if reason == Some(MPV_END_FILE_REASON_ERROR) {
+                        let at = self.shared.lock().unwrap().last_time_pos;
+                        if let Some(cb) = self.on_file_error.lock().unwrap().as_ref() {
+                            cb(at);
+                        }
                     }
                 }
                 MPV_EVENT_FILE_LOADED => {
+                    self.shared.lock().unwrap().last_time_pos = None;
                     // Read the position now: the playlist-pos notification
                     // comes only once the queue is empty, so after a slow
                     // end-file handler this load arrives before it.
@@ -192,6 +213,17 @@ impl Player {
                             {
                                 cb(i as usize);
                             }
+                        }
+                    }
+                    if name == "time-pos"
+                        && (*prop).format == MPV_FORMAT_STRING
+                        && !(*prop).data.is_null()
+                    {
+                        let sptr = *((*prop).data as *const *const c_char);
+                        if !sptr.is_null()
+                            && let Ok(t) = CStr::from_ptr(sptr).to_string_lossy().parse::<f64>()
+                        {
+                            self.shared.lock().unwrap().last_time_pos = Some(t);
                         }
                     }
                     if PLAYBACK_OBSERVED_PROPERTIES.contains(&name) {
@@ -368,6 +400,9 @@ impl PlayerOps for Player {
     }
     fn time_pos(&self) -> Option<f64> {
         self.prop_f64("time-pos")
+    }
+    fn duration(&self) -> Option<f64> {
+        self.prop_f64("duration")
     }
     fn seek_absolute(&self, seconds: f64) {
         self.handle

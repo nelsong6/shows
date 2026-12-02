@@ -59,6 +59,7 @@ Each `round[]` item contains:
 - `reachable`: false while the database can't be reached. Watched marks wait locally and a new round holds until it returns; see "Database outages" in [round-and-advance.md](round-and-advance.md).
 - `error`: why it can't be reached, or `null`.
 - `pending_watches`: watched marks not yet applied to the database.
+- `pending_leaves`: leaves (where playback left an episode; "Leaves" in [round-and-advance.md](round-and-advance.md)) not yet applied to the database.
 
 `sync` and `startup_sync` are absent. A revision change is broadcast through the
 normal status stream so the frontend can refresh library reads after another
