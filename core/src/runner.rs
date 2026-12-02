@@ -683,14 +683,17 @@ impl Runner {
         }
     }
 
-    /// Skip the current episode: record it watched, then jump forward (I7). The
-    /// jump never waits on the NAS, and never happens with the mark unrecorded.
+    /// Skip the current episode: record it watched at the spot it was skipped
+    /// from, then jump forward (I7). The spot becomes its resume position, so
+    /// going back to it carries on from there (P2). The jump never waits on
+    /// the NAS, and never happens with the mark unrecorded.
     pub fn skip(&self) -> ControlOutcome {
         let Some(cur) = self.current() else {
             self.player.skip();
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
         };
-        if let Err(e) = self.record_watched(&cur) {
+        let spot = self.player.time_pos().filter(|p| *p > 1.0);
+        if let Err(e) = self.record_watched(&cur, spot) {
             return ControlOutcome::failed(
                 "watch_not_recorded",
                 format!("{} was not skipped: {e}", cur.show_name),
@@ -703,9 +706,10 @@ impl Runner {
 
     /// Step back to the previous entry in the current round. Navigation only:
     /// going back never marks anything watched, and replaying an already-watched
-    /// entry is a no-op at its natural end (engine I3). The playlist-pos observer
-    /// moves `pos` + the overlay's now-playing as mpv steps back; a finished
-    /// episode replays from the start because [`apply_advance`] clears resume.
+    /// entry is a no-op at its natural end (engine I3). The file's load moves
+    /// `pos` and the overlay's now-playing as mpv steps back, and seeks to its
+    /// resume position: a finished episode replays from the start, a skipped
+    /// one carries on from where it was skipped (P2).
     pub fn previous(&self) -> ControlOutcome {
         if self.current().is_none() {
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
@@ -901,7 +905,7 @@ impl Runner {
                 _ => return,
             }
         };
-        if let Err(e) = self.record_watched(&cur) {
+        if let Err(e) = self.record_watched(&cur, None) {
             log::error!("{} finished but was not recorded: {e}", cur.show_name);
             if let Some(cb) = &self.cb.on_error {
                 cb(&format!(
@@ -1076,14 +1080,16 @@ impl Runner {
             .collect())
     }
 
-    /// Durably note that `entry` was watched. On `Ok` the mark can't be lost,
-    /// whatever the database is doing; [`Runner::apply_pending`] lands it.
-    fn record_watched(&self, entry: &RoundEntry) -> std::io::Result<()> {
+    /// Durably note that `entry` was watched, left at `spot` seconds by a skip
+    /// or played to its end (`None`). On `Ok` the mark can't be lost, whatever
+    /// the database is doing; [`Runner::apply_pending`] lands it.
+    fn record_watched(&self, entry: &RoundEntry, spot: Option<f64>) -> std::io::Result<()> {
         let recorded = self.pending.add(&PendingWatch {
             show_id: entry.show_id.clone(),
             episode_id: entry.episode_id.clone(),
             playlist: entry.playlist.clone(),
             watched_at: chrono::Utc::now().to_rfc3339(),
+            resume_pos: spot,
         });
         self.database_changed();
         recorded
@@ -1112,7 +1118,9 @@ impl Runner {
         self.replica
             .update_round_entry_state(&watch.episode_id, "watched", &watch.playlist)?;
         let pairs = [(watch.show_id.clone(), watch.episode_id.clone())];
-        let (advanced_count, removed_ids) = self.replica.advance_at(&pairs, &watch.watched_at)?;
+        let (advanced_count, removed_ids) =
+            self.replica
+                .advance_at(&pairs, &watch.watched_at, watch.resume_pos)?;
         let mut removed_shows = Vec::new();
         for sid in &removed_ids {
             let v = self.replica.reveal(sid)?;
@@ -1492,6 +1500,97 @@ mod tests {
         assert_eq!(outcome.status(), "skipped");
         assert_eq!(p.skips.load(Ordering::SeqCst), 1);
         assert!(watched(&r, &cur.episode_id).is_some());
+    }
+
+    #[test]
+    fn a_skip_partway_keeps_the_spot_and_going_back_resumes_there() {
+        let r = replica(&[
+            show("s1", "nelson", &["a", "b"]),
+            show("s2", "nelson", &["c"]),
+        ]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        run.on_file_loaded(0);
+        let skipped = run.current().unwrap();
+        *p.time.lock().unwrap() = Some(612.0);
+
+        assert!(run.skip().ok());
+        assert!(watched(&r, &skipped.episode_id).is_some());
+        assert_eq!(r.resume_pos(&skipped.episode_id).unwrap(), Some(612.0));
+
+        // mpv moves on to the next entry, then 'previous' steps back to it.
+        run.on_file_loaded(1);
+        *p.seeked.lock().unwrap() = None;
+        assert!(run.previous().ok());
+        assert_eq!(p.prevs.load(Ordering::SeqCst), 1);
+        run.on_file_loaded(0);
+        assert_eq!(*p.seeked.lock().unwrap(), Some(612.0));
+    }
+
+    #[test]
+    fn a_skip_partway_through_a_rewatch_keeps_the_new_spot() {
+        let r = replica(&[
+            show("s1", "nelson", &["a", "b"]),
+            show("s2", "nelson", &["c"]),
+        ]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        let cur = run.current().unwrap();
+        run.on_file_loaded(0);
+        *p.time.lock().unwrap() = Some(300.0);
+        run.skip();
+
+        // Back to it, watched further, and skipped again.
+        run.on_file_loaded(0);
+        *p.time.lock().unwrap() = Some(900.0);
+        assert!(run.skip().ok());
+
+        assert_eq!(r.resume_pos(&cur.episode_id).unwrap(), Some(900.0));
+        assert_eq!(r.show_history(&cur.show_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_natural_end_still_replays_from_the_start() {
+        let r = replica(&[
+            show("s1", "nelson", &["a", "b"]),
+            show("s2", "nelson", &["c"]),
+        ]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        let cur = run.current().unwrap();
+        run.on_file_loaded(0);
+        *p.time.lock().unwrap() = Some(1290.0);
+        run.save_resume();
+        assert_eq!(r.resume_pos(&cur.episode_id).unwrap(), Some(1290.0));
+
+        run.on_natural_end();
+        assert!(watched(&r, &cur.episode_id).is_some());
+        assert_eq!(r.resume_pos(&cur.episode_id).unwrap(), None);
+
+        *p.seeked.lock().unwrap() = None;
+        run.on_file_loaded(0);
+        assert_eq!(*p.seeked.lock().unwrap(), None);
     }
 
     #[test]
@@ -2453,6 +2552,7 @@ mod tests {
         set_round(&run);
         let cur = run.current().unwrap();
 
+        *p.time.lock().unwrap() = Some(420.0);
         nas.go_down(&r);
         assert!(run.skip().ok());
         assert_eq!(p.skips.load(Ordering::SeqCst), 1);
@@ -2463,6 +2563,7 @@ mod tests {
         assert!(run.check_database().is_some());
         assert_eq!(run.pending.count(), 0);
         assert!(watched(&r, &cur.episode_id).is_some());
+        assert_eq!(r.resume_pos(&cur.episode_id).unwrap(), Some(420.0));
     }
 
     #[test]
@@ -2619,6 +2720,7 @@ mod tests {
                 episode_id: first_pick.episode_id.clone(),
                 playlist: first_pick.playlist.clone(),
                 watched_at: chrono::Utc::now().to_rfc3339(),
+                resume_pos: None,
             })
             .unwrap();
 

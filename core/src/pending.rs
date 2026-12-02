@@ -16,12 +16,18 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingWatch {
     pub show_id: String,
     pub episode_id: String,
     pub playlist: String,
     pub watched_at: String,
+    /// Where playback left the episode, in seconds: the spot a skip was
+    /// pressed at, which becomes its resume position so going back to it
+    /// carries on from there. None for a natural end, which leaves the
+    /// episode to replay from the start (P2). A line without it, as earlier
+    /// releases wrote, reads as None.
+    pub resume_pos: Option<f64>,
 }
 
 pub struct PendingWatches {
@@ -165,7 +171,38 @@ mod tests {
             episode_id: episode_id.into(),
             playlist: "nelson".into(),
             watched_at: "2026-11-07T00:00:00Z".into(),
+            resume_pos: None,
         }
+    }
+
+    #[test]
+    fn a_skips_spot_survives_a_restart_and_older_lines_read_as_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.jsonl");
+        let skipped = PendingWatch {
+            resume_pos: Some(612.5),
+            ..watch("e1")
+        };
+        PendingWatches::open(path.clone()).add(&skipped).unwrap();
+        // A mark written before marks carried a spot: a natural end.
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(
+                b"{\"show_id\":\"s1\",\"episode_id\":\"e2\",\"playlist\":\"nelson\",\"watched_at\":\"2026-11-07T00:00:00Z\"}
+",
+            )
+            .unwrap();
+
+        let mut seen = Vec::new();
+        PendingWatches::open(path)
+            .flush(|w| {
+                seen.push(w.clone());
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(seen, [skipped, watch("e2")]);
     }
 
     #[test]

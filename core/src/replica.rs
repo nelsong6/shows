@@ -428,7 +428,7 @@ impl Replica {
     /// watched_at/removed_at, append history. Returns (newly-watched, removed ids).
     #[cfg(test)]
     pub fn advance(&self, entries: &[(String, String)]) -> DbResult<(usize, Vec<String>)> {
-        self.advance_at(entries, &now())
+        self.advance_at(entries, &now(), None)
     }
 
     /// Marks episodes watched by their IDs alone, through [`Replica::advance_at`], so a
@@ -458,16 +458,22 @@ impl Replica {
             }
             Ok(())
         })?;
-        let (n, _) = self.advance_at(&entries, &now())?;
+        let (n, _) = self.advance_at(&entries, &now(), None)?;
         Ok((n, unknown))
     }
 
     /// [`Replica::advance`] with the time the episodes were watched, which
-    /// differs from now when a mark waited out an outage.
+    /// differs from now when a mark waited out an outage, and where playback
+    /// left them. `left_at` is a skip's spot: it becomes the resume position,
+    /// on an episode watched before too, so going back to it carries on from
+    /// there. `None` is a natural end (or a mark made away from the player):
+    /// a newly watched episode then loses its resume position and replays
+    /// from the start (P2), and one watched before is left as it was (I3).
     pub fn advance_at(
         &self,
         entries: &[(String, String)],
         at: &str,
+        left_at: Option<f64>,
     ) -> DbResult<(usize, Vec<String>)> {
         let mut by_show: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (sid, eid) in entries {
@@ -482,13 +488,22 @@ impl Replica {
                     continue;
                 };
                 let (history, n, tombstoned) = engine::advance(&mut sh, eids, at);
+                if let Some(pos) = left_at {
+                    for ep in &sh.episodes {
+                        let rewatched = eids.contains(&ep.id)
+                            && !history.iter().any(|h| h.episode_id == ep.id);
+                        if rewatched {
+                            write_resume(&tx, &ep.id, Some(pos), at)?;
+                        }
+                    }
+                }
                 if n == 0 {
                     continue;
                 }
                 for h in &history {
                     tx.execute(
-                        "UPDATE episodes SET watched_at=?1, resume_pos=NULL, updated_at=?2, dirty=0 WHERE id=?3",
-                        params![at, at, h.episode_id],
+                        "UPDATE episodes SET watched_at=?1, resume_pos=?2, updated_at=?3, dirty=0 WHERE id=?4",
+                        params![at, left_at, at, h.episode_id],
                     )?;
                     tx.execute(
                         "INSERT INTO watch_history(id,show_id,episode_id,relative_path,played_at,dirty) VALUES(?1,?2,?3,?4,?5,0)",
@@ -536,24 +551,7 @@ impl Replica {
 
     pub fn set_resume(&self, episode_id: &str, pos: Option<f64>) -> DbResult<()> {
         let now = now();
-        self.with_conn(|conn| {
-            let current = conn
-                .query_row(
-                    "SELECT resume_pos FROM episodes WHERE id=?1",
-                    params![episode_id],
-                    |r| r.get::<_, Option<f64>>(0),
-                )
-                .optional()?
-                .flatten();
-            if resume_pos_matches(current, pos) {
-                return Ok(());
-            }
-            conn.execute(
-                "UPDATE episodes SET resume_pos=?1, updated_at=?2, dirty=0 WHERE id=?3",
-                params![pos, now, episode_id],
-            )?;
-            Ok(())
-        })
+        self.with_conn(|conn| write_resume(conn, episode_id, pos, &now))
     }
 
     pub fn set_subtitle_track(&self, episode_id: &str, sid: &str) -> DbResult<()> {
@@ -919,20 +917,7 @@ impl Replica {
             if state.is_some_and(|s| s != "playing") {
                 mark_playing(&tx, episode_id, playlist, &now)?;
             }
-            let current = tx
-                .query_row(
-                    "SELECT resume_pos FROM episodes WHERE id=?1",
-                    params![episode_id],
-                    |r| r.get::<_, Option<f64>>(0),
-                )
-                .optional()?
-                .flatten();
-            if !resume_pos_matches(current, Some(pos)) {
-                tx.execute(
-                    "UPDATE episodes SET resume_pos=?1, updated_at=?2, dirty=0 WHERE id=?3",
-                    params![pos, now, episode_id],
-                )?;
-            }
+            write_resume(&tx, episode_id, Some(pos), &now)?;
             tx.commit()
         })
     }
@@ -1142,6 +1127,26 @@ fn mark_playing(
         "UPDATE round_queue SET updated_at=?1, dirty=0 WHERE playlist=?2",
         params![now, playlist],
     )?;
+    Ok(())
+}
+
+/// Set an episode's resume position, writing nothing when it already holds
+/// that position, so an unchanged place doesn't bump the shared revision.
+fn write_resume(conn: &Connection, episode_id: &str, pos: Option<f64>, now: &str) -> DbResult<()> {
+    let current = conn
+        .query_row(
+            "SELECT resume_pos FROM episodes WHERE id=?1",
+            params![episode_id],
+            |r| r.get::<_, Option<f64>>(0),
+        )
+        .optional()?
+        .flatten();
+    if !resume_pos_matches(current, pos) {
+        conn.execute(
+            "UPDATE episodes SET resume_pos=?1, updated_at=?2, dirty=0 WHERE id=?3",
+            params![pos, now, episode_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1448,6 +1453,29 @@ mod tests {
         r.set_resume("a", Some(123.5)).unwrap();
         r.advance(&[("s1".into(), "a".into())]).unwrap();
         assert_eq!(r.resume_pos("a").unwrap(), None);
+    }
+
+    #[test]
+    fn a_skip_keeps_its_spot_as_the_resume_position() {
+        let r = Replica::new(":memory:");
+        seed(&r);
+        r.set_resume("a", Some(500.0)).unwrap();
+        let pairs = [("s1".to_string(), "a".to_string())];
+
+        let (n, _) = r.advance_at(&pairs, &now(), Some(612.0)).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(r.resume_pos("a").unwrap(), Some(612.0));
+
+        // Skipped again partway through a rewatch: still watched once, and
+        // the newer spot is kept.
+        let (again, _) = r.advance_at(&pairs, &now(), Some(840.0)).unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(r.resume_pos("a").unwrap(), Some(840.0));
+        assert_eq!(r.show_history("s1").unwrap().len(), 1);
+
+        // A rewatch that plays to its end is a no-op (I3).
+        r.advance_at(&pairs, &now(), None).unwrap();
+        assert_eq!(r.resume_pos("a").unwrap(), Some(840.0));
     }
 
     #[test]

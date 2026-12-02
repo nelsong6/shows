@@ -36,7 +36,7 @@ There is no partial-success state. The per-show fan-out is committed as one tran
 
 ### I3. Advance is idempotent on re-played episodes
 
-Advancing an already-watched `(show_id, episode_id)` is a no-op for that entry — `engine.advance` skips any episode whose `watched_at` is already set — so the returned newly-watched count reflects only freshly-watched episodes. Re-applying the same advance is therefore safe: a sync replayed after a crash, or the same episode reached twice, changes nothing the second time.
+Advancing an already-watched `(show_id, episode_id)` is a no-op for that entry — `engine.advance` skips any episode whose `watched_at` is already set — so the returned newly-watched count reflects only freshly-watched episodes. Re-applying the same advance is therefore safe: a sync replayed after a crash, or the same episode reached twice, changes nothing the second time. The one thing a skip still writes on an already-watched episode is its spot (P2), and writing the same spot again changes nothing either.
 
 ### I4. Tombstoned shows do not appear in subsequent rounds
 
@@ -57,6 +57,8 @@ One episode per active show per round. This is structural, not a soft limit — 
 An advance need not cover the *entire* round — a single `(show_id, episode_id)` is valid, and each entry is marked watched independently (the count reflects only the newly-watched, per I3). Advancing one entry is the **per-episode skip**: "I'm done with this one, move that show forward now," without waiting for the rest of the round. On the desktop this is the `n` control (`runner.skip`), which records the current episode as watched and then jumps mpv forward; the jump never happens with the mark unrecorded. (Natural advance — A1 — is the same one-entry operation, triggered by an episode's EOF rather than by the user.)
 
 The skip marks the episode **watched** (a `watch_history` row is written; the show offers its next-lowest-position unwatched episode next). To move past an episode *without* counting it watched, use defer (below).
+
+A skip keeps the episode's spot: the playback position it was pressed at becomes the episode's `resume_pos`, so going back to it (previous, or Play Show on its show) carries on from there rather than from the start (P2). The spot travels in the watched mark itself (`PendingWatch.resume_pos`), so it lands with the mark, in the same transaction, during an outage too (O2). A skip in the first second records no spot, and the episode replays from the start.
 
 ## Failure modes
 
@@ -103,7 +105,7 @@ The only local write path is the pending-watch list under
 The database is on a network share, and Windows gives up an open file's handle for good when its SMB session drops, so a connection held through an outage fails forever while a new one works at once. An outage is routine, and watching continues through it.
 
 - **O1. A database failure never crashes anything.** Every `Replica` call returns its error. A failed connection is replaced once straight away; if that fails too, the database is unreachable and every call fails at once, without waiting on the network, until `Replica::revision` reconnects. A reconnection never creates the file: a missing database is a failure, not an empty library.
-- **O2. Every watched mark goes through the pending list.** `runner.record_watched` durably appends the mark to `pending-watches-<database hash>.jsonl` in `%APPDATA%\shows`, then it is applied to the database at once if possible. There is one path, reachable or not. A list that can't be written is the only way a mark fails, and then a skip reports the failure and playback stays put.
+- **O2. Every watched mark goes through the pending list.** `runner.record_watched` durably appends the mark, with a skip's spot (I7), to `pending-watches-<database hash>.jsonl` in `%APPDATA%\shows`, then it is applied to the database at once if possible. There is one path, reachable or not. A list that can't be written is the only way a mark fails, and then a skip reports the failure and playback stays put.
 - **O3. Marks land when the database returns.** The revision watcher notices within its two-second poll, applies the list oldest first with each mark's original time, and restores the `playing` entry (M3). A mark applied twice changes nothing (I3), so a crash mid-replay is safe, and two computers that watched the same episode offline end with one watch.
 - **O4. Drift between computers reconciles on return, and need not be perfect.** Each computer keeps playing its loaded round. If both play the same episode, I3 settles it. Anything else drift produces, such as another computer starting a new round meanwhile, is accepted.
 - **O5. A round boundary waits.** A loaded round plays on from the local cache, but the next round can only come from the database, and waiting marks land before it is picked. The runner holds in `fetching` with the message "waiting for the NAS database", and starts again when it returns. A failed read is never read as an empty playlist: `drained` means the database said so. The same hold covers starting the app with the NAS down.
@@ -129,7 +131,7 @@ Previous (`runner.previous`, the `p` control) steps mpv back to the prior entry 
 Invariants:
 
 - **P1. Previous never marks watched.** Stepping back is navigation only. If the revisited episode was already watched, replaying it to its natural end is a no-op by I3 — so back-and-forth navigation can neither double-advance nor skip an unwatched episode, and the round boundary (detected from playlist exhaustion, not an end-file tally) is unaffected.
-- **P2. A replayed episode restarts from the beginning.** `replica.advance` clears `resume_pos` when it marks an episode watched, so stepping back to a finished episode plays it from the start rather than its prior resume point.
+- **P2. A finished episode replays from the start; a skipped one resumes where it was skipped.** A watched mark sets the episode's `resume_pos` to where playback left it (`replica.advance_at`'s `left_at`). A natural end clears it when it first marks the episode watched, so stepping back to a finished episode plays it from the start rather than its last saved position. A skip leaves it at the spot the skip was pressed at (I7), on an episode watched before too, so stepping back to it carries on from there. Every file load seeks to the episode's `resume_pos`, watched or not.
 
 Previous is navigation; skip (I7) and defer (D1–D3) are the operations that change watched/queue state.
 
