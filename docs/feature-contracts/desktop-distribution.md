@@ -26,8 +26,10 @@ declares, and the player's own `update` command moves the PC onto it.
   `C:\Program Files\at-home\shows\<tag>`, and the `current` junction switches to
   it. A release folder something still runs from is not pruned.
 - **I3. Local execution.** The player runs from that local folder, so video startup
-  does not depend on executing binaries over SMB. `current` is on PATH, so
-  `shows-desktop mark-watched` runs in any shell.
+  does not depend on executing binaries over SMB. Nothing is written into the
+  release folder, which a signed-in user can't write: the overlay's WebView2 data
+  is in `%LOCALAPPDATA%\shows\WebView2`. at-update's app execution alias runs
+  `shows-desktop mark-watched` in any shell.
 - **I4. Independent terminal client.** The desktop release ships only
   `shows-desktop.exe` and `libmpv-2.dll`. The remote is built, signed and installed
   from [its own repository](https://forgejo.romaine.life/nelsong6/shows-remote);
@@ -48,13 +50,16 @@ at server in the signed-in desktop, on each PC whose release changed
   objects when the window's message loop ends, before the process exits, so the
   process ends on every graphics driver and the new copy can start.
 - **U2. A closed player stays closed.** With no player open, the update starts
-  nothing.
+  nothing, unless an earlier update closed it and its start failed: the update
+  marks a player it closes (`%LOCALAPPDATA%\shows\reopen-after-update`) until it
+  sees it open again, so the next release reopens it.
 - **U3. Development copies are left.** A player running from anywhere but an
   installed release (`dev-shows.ps1 desktop`'s build) is not closed or restarted.
 - **U4. Bounded and logged.** A player that doesn't close within 15 seconds is left
   running on its release and the update fails; a started player that doesn't open
   its round, paused, within 30 seconds fails it. Every outcome is a line in
   `shows.log`.
-- **U5. The NAS launcher is retired.** The update removes the launcher's install,
-  `%LOCALAPPDATA%\shows`, once nothing runs from it, and points a desktop
+- **U5. The NAS launcher is retired.** The update removes what the launcher put in
+  `%LOCALAPPDATA%\shows` (its versions, channels, script and state) once nothing
+  runs from it, leaving the player's own files there, and points a desktop
   `Shows.lnk` that started the launcher at `current`'s player.

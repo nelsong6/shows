@@ -61,6 +61,8 @@ fn update(current: &Path) -> Result<(), Error> {
     let launcher = launcher_install();
     log::info!("update: moving this PC onto {}", release.display());
 
+    // A player an earlier update closed and couldn't reopen is reopened now.
+    let reopen = launcher.join(REOPEN);
     let mut restart = false;
     if let Some(running) = running_player()? {
         match classify(&running.image, &release, &launcher) {
@@ -74,10 +76,16 @@ fn update(current: &Path) -> Result<(), Error> {
                     "update: closing the open player ({})",
                     running.image.display()
                 );
+                std::fs::create_dir_all(&launcher)
+                    .and_then(|()| std::fs::write(&reopen, ""))
+                    .map_err(|e| format!("{} wasn't written: {e}", reopen.display()))?;
                 running.close()?;
                 restart = true;
             }
         }
+    } else if reopen.exists() {
+        log::info!("update: an earlier update closed the player and didn't reopen it");
+        restart = true;
     }
 
     // A failure here is logged and the rest goes on: the player still moves.
@@ -90,9 +98,16 @@ fn update(current: &Path) -> Result<(), Error> {
 
     if restart {
         start(current, &entry)?;
+        if let Err(e) = std::fs::remove_file(&reopen) {
+            log::error!("update: {} wasn't removed: {e}", reopen.display());
+        }
     }
     Ok(())
 }
+
+/// In the player's local folder: an update closed the player and hasn't yet seen it
+/// open again, so the next update starts it.
+const REOPEN: &str = "reopen-after-update";
 
 /// The retired launcher's install folder (`scripts/launch-shows.ps1` until at-update).
 fn launcher_install() -> PathBuf {
@@ -220,24 +235,57 @@ fn running_player() -> Result<Option<Running>, Error> {
     Ok(Some(running))
 }
 
-/// Removes the retired launcher's install. Its files are the launcher's alone: the
-/// player keeps its data in `%APPDATA%\shows`.
+/// Removes what the retired launcher put in `install`: its copied versions, channel
+/// junctions, retired agents folder, script, state and staging folders. The rest of
+/// the folder is the player's (its WebView2 data) and stays.
 fn retire_launcher(install: &Path) -> Result<(), Error> {
-    if !install.exists() {
+    let Ok(entries) = std::fs::read_dir(install) else {
         return Ok(());
+    };
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !launcher_owns(&name) {
+            continue;
+        }
+        let path = entry.path();
+        // remove_dir_all removes a junction (the launcher's channels) without entering it.
+        let gone = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+        match gone {
+            Ok(()) => removed.push(name),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
     }
-    // remove_dir_all removes a junction (the launcher's channels) without entering it.
-    std::fs::remove_dir_all(install).map_err(|e| {
-        format!(
-            "the retired launcher's install {} wasn't removed: {e}",
+    if !removed.is_empty() {
+        log::info!(
+            "update: removed the retired launcher's {} from {}",
+            removed.join(", "),
             install.display()
+        );
+    }
+    if !failed.is_empty() {
+        return Err(format!(
+            "the retired launcher's files in {} weren't all removed: {}",
+            install.display(),
+            failed.join("; ")
         )
-    })?;
-    log::info!(
-        "update: removed the retired launcher's install {}",
-        install.display()
-    );
+        .into());
+    }
     Ok(())
+}
+
+/// Whether a name in `%LOCALAPPDATA%\shows` is the retired launcher's.
+fn launcher_owns(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "versions" | "channels" | "agents" | "launch-shows.ps1"
+    ) || (name.starts_with("launcher-state-") && name.ends_with(".json"))
+        || name.starts_with(".staging-")
 }
 
 /// Whether a shortcut's arguments start the retired launcher.
@@ -478,6 +526,37 @@ mod tests {
 
         assert!(!repoint(&other, &entry).unwrap());
         assert_eq!(read_shortcut(&other).0, other_args);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn retiring_the_launcher_keeps_the_players_own_data() {
+        let dir = std::env::temp_dir().join(format!("shows-retire-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in [
+            "versions/v0.1.19",
+            "agents",
+            "WebView2/EBWebView",
+            ".staging-ab12",
+        ] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for file in [
+            "launch-shows.ps1",
+            "launcher-state-stable.json",
+            "WebView2/EBWebView/Local State",
+        ] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        retire_launcher(&dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["WebView2"]);
+        assert!(dir.join("WebView2/EBWebView/Local State").exists());
+        // Nothing left to retire: nothing to do.
+        retire_launcher(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -485,13 +485,21 @@ impl Compositor {
             dcomp.Commit()?;
         }
 
-        // WebView2 environment + composition controller (visual hosting).
+        // WebView2 environment + composition controller (visual hosting). Its data
+        // goes in `%LOCALAPPDATA%\shows\WebView2`: WebView2's default is beside the
+        // executable, which a release installed under Program Files can't write.
+        let user_data = windows::core::HSTRING::from(crate::webview2_data_dir().as_os_str());
         let environment = {
             let (tx, rx) = mpsc::channel();
             CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-                Box::new(|handler| unsafe {
-                    CreateCoreWebView2Environment(&handler)
-                        .map_err(webview2_com::Error::WindowsError)
+                Box::new(move |handler| unsafe {
+                    CreateCoreWebView2EnvironmentWithOptions(
+                        windows::core::PCWSTR::null(),
+                        &user_data,
+                        None::<&ICoreWebView2EnvironmentOptions>,
+                        &handler,
+                    )
+                    .map_err(webview2_com::Error::WindowsError)
                 }),
                 Box::new(move |hr, env| {
                     hr?;
