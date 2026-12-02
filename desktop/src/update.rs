@@ -18,7 +18,6 @@
 //! open itself, and clears the reopen mark once it is up.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{
@@ -26,8 +25,8 @@ use windows::Win32::System::Com::{
     CoTaskMemFree, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    INFINITE, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, IShellLinkW, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellLink,
@@ -38,8 +37,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Interface, PWSTR, w};
 
 const ENTRY: &str = "shows-desktop.exe";
-/// How long a closing player has to save its place and exit.
-const CLOSE_WAIT: Duration = Duration::from_secs(15);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -175,16 +172,19 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// Closes the window as its close button does, and waits for the process to end.
+    /// Closes the window as its close button does, and waits for the process to end:
+    /// its handle is signaled when it exits, so there is no time limit. A close that
+    /// hangs keeps the update waiting with it, and the new player starts once the old
+    /// one is gone, since a second copy would only switch to the old window and quit.
     fn close(&self) -> Result<(), Error> {
         unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
             .map_err(|e| format!("couldn't ask the open player to close: {e}"))?;
-        let waited = unsafe { WaitForSingleObject(self.process, CLOSE_WAIT.as_millis() as u32) };
+        let waited = unsafe { WaitForSingleObject(self.process, INFINITE) };
         if waited != WAIT_OBJECT_0 {
             return Err(format!(
-                "the open player didn't close within {}s; it was left on {}",
-                CLOSE_WAIT.as_secs(),
-                self.image.display()
+                "waiting for the open player ({}) to exit failed: {}",
+                self.image.display(),
+                windows::core::Error::from_thread()
             )
             .into());
         }
