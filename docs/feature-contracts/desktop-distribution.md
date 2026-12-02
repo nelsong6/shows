@@ -50,18 +50,17 @@ at server in the signed-in desktop, on each PC whose release changed
   objects when the window's message loop ends, before the process exits, so the
   process ends on every graphics driver and the new copy can start.
 - **U2. A closed player stays closed.** With no player open, the update starts
-  nothing, unless an earlier update closed it and its start failed: the update
-  marks a player it closes (`%LOCALAPPDATA%\shows\reopen-after-update`) until it
-  sees it open again, so the next release reopens it.
+  nothing, unless an earlier update closed it and it hasn't opened since: the
+  update marks a player it closes (`%LOCALAPPDATA%\shows\reopen-after-update`),
+  and the player removes the mark once its window and overlay are up, so a
+  release whose player fails to open is reopened by the next one.
 - **U3. Development copies are left.** A player running from anywhere but an
   installed release (`dev-shows.ps1 desktop`'s build) is not closed or restarted.
 - **U4. Bounded and logged.** A player that doesn't close within 15 seconds is left
-  running on its release and the update fails. A started player is open once its
-  control server answers, whatever it is doing (copying an uncached round's files
-  can take minutes); the update fails when it exits first, quoting what it said as
-  it died (the player writes the error that ends it, in words, to its log and its
-  error output), when it doesn't answer within 30 seconds, and when it opens into
-  an error or playing. Every outcome is a line in `shows.log`.
+  running on its release and the update fails. The update starts the new player
+  and ends: nothing reads its result, so nothing waits on the player. A player
+  that fails to open writes the error that ends it, in words, to `shows.log` (and
+  its error output) itself. Every outcome is a line in `shows.log`.
 - **U5. The NAS launcher is retired.** The update removes what the launcher put in
   `%LOCALAPPDATA%\shows` (its versions, channels, script and state) once nothing
   runs from it, leaving the player's own files there, and points a desktop

@@ -253,6 +253,8 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let compositor = Compositor::create(handle.clone(), &overlay_url)?;
     let _audio_monitor = audio_monitor::AudioMonitor::start(Arc::downgrade(&player))?;
     log::info!("compositor + render context ready");
+    // Window and overlay are up: an update that closed this player sees it open again.
+    update::player_opened();
 
     // Test hook: play a file directly to verify the GPU video path (the runner
     // drives real playback; this just exercises mpv -> GL -> DComp).

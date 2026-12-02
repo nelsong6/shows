@@ -6,17 +6,19 @@
 //! 1. A player running from a release (at-update's, or the retired launcher's) is asked
 //!    to close the way its own close button closes it, which commits the resume position,
 //!    and is waited for. A development copy, or one already on this release, is left.
-//! 2. The retired launcher's install, `%LOCALAPPDATA%\shows` (its copied versions, channel
-//!    junctions and script), is removed once nothing runs from it.
+//! 2. What the retired launcher put in `%LOCALAPPDATA%\shows` (its copied versions,
+//!    channel junctions and script) is removed once nothing runs from it.
 //! 3. A desktop shortcut that started that launcher is pointed at `current`'s player.
-//! 4. A player that was closed in step 1 is started again from `current`, and opens paused
-//!    on the database's place like any launch. A closed player stays closed.
+//! 4. A player that was closed in step 1, or that an earlier update closed and that
+//!    hasn't opened since, is started from `current` and left; it opens paused on the
+//!    database's place like any launch. A closed player stays closed.
 //!
 //! Each step's outcome goes to `shows.log`; at-update runs this in the background and reads
-//! no exit code.
+//! no exit code, so nothing waits on the started player. The player logs a failure to
+//! open itself, and clears the reopen mark once it is up.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{
@@ -38,8 +40,6 @@ use windows::core::{HSTRING, Interface, PWSTR, w};
 const ENTRY: &str = "shows-desktop.exe";
 /// How long a closing player has to save its place and exit.
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
-/// How long the new copy has to open its round.
-const START_WAIT: Duration = Duration::from_secs(30);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -99,10 +99,7 @@ fn update(current: &Path) -> Result<(), Error> {
     if restart {
         let mut player = std::process::Command::new(&entry);
         player.current_dir(current);
-        start(player, &shows_control::control_addr()?)?;
-        if let Err(e) = std::fs::remove_file(&reopen) {
-            log::error!("update: {} wasn't removed: {e}", reopen.display());
-        }
+        start(player)?;
     }
     Ok(())
 }
@@ -362,81 +359,25 @@ fn repoint(shortcut: &Path, entry: &Path) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// Starts the player (from `current`) and waits for it to open its round, paused.
-fn start(mut player: std::process::Command, control: &str) -> Result<(), Error> {
-    let mut child = player
-        .stderr(std::process::Stdio::piped())
+/// Starts the player and leaves it: at-update reads nothing from this step, and the
+/// player records its own failure to open in its log (main.rs) and clears the reopen
+/// mark itself once open (`player_opened`).
+fn start(mut player: std::process::Command) -> Result<(), Error> {
+    player
         .spawn()
         .map_err(|e| format!("the player wasn't started again: {e}"))?;
-    // What the player says as it fails (main.rs writes its error there). Read on a
-    // thread: a process the player started may hold the pipe open past its exit.
-    let said = child.stderr.take().map(|mut pipe| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
-            let _ = tx.send(text);
-        });
-        rx
-    });
-    let deadline = Instant::now() + START_WAIT;
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            let text = said
-                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
-                .unwrap_or_default();
-            return Err(exited(status, &text).into());
-        }
-        if let Ok(status) = shows_control::Client::connect_to(control)
-            .and_then(|c| c.execute(&shows_control::Command::Status {}))
-            && let Some(opened) = opened(&status)
-        {
-            let opened = opened?;
-            log::info!("update: the player is open again on this release, {opened}");
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            return Err(format!(
-                "the started player didn't answer on {control} within {}s",
-                START_WAIT.as_secs()
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    log::info!("update: started the player on this release");
+    Ok(())
 }
 
-/// Whether a started player's status shows it open: `None` while it is still loading
-/// its round into playback, `Some(Ok(what it is doing))` once it is open, and
-/// `Some(Err(..))` when it opened into an error or opened playing. A player whose round
-/// isn't cached copies the round's files first, which can take minutes; it is open
-/// while it does.
-fn opened(status: &serde_json::Value) -> Option<Result<String, String>> {
-    let message = status["message"].as_str().unwrap_or_default();
-    match status["phase"].as_str()? {
-        "error" => Some(Err(format!(
-            "the started player opened with an error: {message}"
-        ))),
-        "playing" if shows_control::playback_ready(status) => {
-            Some(if status["playback"]["paused"].as_bool() == Some(true) {
-                Ok("paused".to_string())
-            } else {
-                Err("the started player opened playing; it must open paused".to_string())
-            })
-        }
-        "playing" => None,
-        phase => Some(Ok(format!("{phase}: {message}"))),
-    }
-}
-
-/// The update's message for a started player that exited as it opened: what the
-/// player said, else that it said nothing.
-fn exited(status: std::process::ExitStatus, said: &str) -> String {
-    let said = said.trim();
-    if said.is_empty() {
-        format!("the started player exited ({status}) as it opened, saying nothing")
-    } else {
-        format!("the started player didn't open: {said} ({status})")
+/// Called by the player once its window and overlay are up: an update that closed it
+/// has now seen it open again, so the next update needn't reopen it.
+pub fn player_opened() {
+    let reopen = launcher_install().join(REOPEN);
+    match std::fs::remove_file(&reopen) {
+        Ok(()) => log::info!("open again after an update; {} removed", reopen.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::error!("{} wasn't removed: {e}", reopen.display()),
     }
 }
 
@@ -605,65 +546,6 @@ mod tests {
         // Nothing left to retire: nothing to do.
         retire_launcher(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A control address no player can answer on. This PC's real port may have a
-    /// player open behind it: the Windows CI runner is upstairspc, the TV.
-    const NO_PLAYER: &str = "127.0.0.1:0";
-
-    /// SHOWS-32: the treadmill's player was open and copying its round's files when
-    /// the update, waiting only for playback, called it a failure after 30 seconds.
-    #[test]
-    fn a_player_copying_its_round_is_open() {
-        use serde_json::json;
-        let fetching = json!({"phase": "fetching", "message": "copying 3 of 7 files"});
-        assert_eq!(
-            opened(&fetching),
-            Some(Ok("fetching: copying 3 of 7 files".into()))
-        );
-        let loading = json!({"phase": "playing", "round_pos": 0, "round": [], "playback": {}});
-        assert_eq!(opened(&loading), None);
-        let paused = json!({"phase": "playing", "round_pos": 0,
-            "round": [{"episode_id": "e1"}], "playback": {"time_pos": 1.0, "paused": true}});
-        assert_eq!(opened(&paused), Some(Ok("paused".into())));
-        let playing = json!({"phase": "playing", "round_pos": 0,
-            "round": [{"episode_id": "e1"}], "playback": {"time_pos": 1.0, "paused": false}});
-        assert!(matches!(opened(&playing), Some(Err(_))));
-        let failed = json!({"phase": "error", "message": "S:\\shows.db can't be opened"});
-        assert_eq!(
-            opened(&failed),
-            Some(Err(
-                "the started player opened with an error: S:\\shows.db can't be opened".into()
-            ))
-        );
-    }
-
-    /// A player that dies as it opens: what it said is in the update's error, not
-    /// just its exit code (SHOWS-32: v0.1.21 died with Access is denied, and the
-    /// update recorded only "exit code: 1").
-    #[test]
-    fn a_player_that_fails_to_open_is_quoted() {
-        let mut failing = std::process::Command::new("cmd.exe");
-        failing.args([
-            "/d",
-            "/c",
-            "echo the overlay's browser (WebView2) didn't start: Access is denied. 1>&2 & exit /b 1",
-        ]);
-        let error = start(failing, NO_PLAYER).unwrap_err().to_string();
-        assert!(
-            error.starts_with(
-                "the started player didn't open: the overlay's browser (WebView2) didn't start: Access is denied."
-            ),
-            "{error}"
-        );
-        assert!(error.ends_with("(exit code: 1)"), "{error}");
-
-        let mut silent = std::process::Command::new("cmd.exe");
-        silent.args(["/d", "/c", "exit /b 1"]);
-        assert_eq!(
-            start(silent, NO_PLAYER).unwrap_err().to_string(),
-            "the started player exited (exit code: 1) as it opened, saying nothing"
-        );
     }
 
     #[test]
