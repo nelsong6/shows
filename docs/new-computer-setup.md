@@ -17,48 +17,22 @@ elsewhere.
 
 ## Local Paths
 
-- Versioned app installs: `%LOCALAPPDATA%\shows\versions\<version>`
+- Installed releases: `C:\Program Files\at-home\shows\<tag>`, with `current` the
+  one in use
 - Local watching cache: `D:\Downloads\Watching`
 - Release log: `%APPDATA%\shows\shows.log`
 
 If `SHOWS_LOCAL_WATCHING_DIR` is set, it overrides `D:\Downloads\Watching`.
 
-## Install the launcher
+## Install
 
-After a channel has been published to `S:\shows-app`, run:
+Nothing to run: at-update installs the latest release on every home PC, a new
+one at its first logon, and every later release as it publishes. The at menu's
+`shows` entry starts it. See
+[desktop-distribution.md](feature-contracts/desktop-distribution.md).
 
-```powershell
-pwsh -ExecutionPolicy Bypass -File `
-  S:\shows-app\install-shows-launcher.ps1 `
-  -Channel stable
-```
-
-Use `-Channel dev` on computers that should follow locally published development
-builds. The shortcut checks the channel manifest before every launch, verifies
-the bundle hashes, installs it into a new versioned local directory, retains the
-previous version for rollback, and starts the local executable.
-
-Shows remote is a separate home tool: home-sync installs its signed release on
-every home PC, and the at menu opens it. The desktop installer does not install or
-update it. See [Shows Remote](shows-remote.md).
-
-## Publish a build
-
-Advance the stable channel to CI's latest release (or name one with
-`-Release v0.1.<n>`); nothing is compiled locally:
-
-```powershell
-.\scripts\publish-shows-channel.ps1 -Channel stable
-```
-
-Publish a local development build to the dev channel:
-
-```powershell
-.\scripts\publish-shows-channel.ps1 -Channel dev
-```
-
-A channel manifest is replaced only after the complete versioned bundle has
-reached the NAS.
+Shows remote is a separate app with its own release, which at-update installs
+the same way. See [Shows Remote](shows-remote.md).
 
 ## Database health check
 
@@ -75,12 +49,6 @@ repair controls only for genuinely bad current-round entries.
 
 ## Development setup
 
-PowerShell 7, Rust, Node, devctl and an installed Shows bundle are required.
-Install the development command from the default-branch checkout:
-
-```powershell
-.\scripts\install-shows-launcher.ps1 -DevelopmentRepo D:\repos\shows
-```
-
-`shows-dev` selects the current Shows worktree when invoked inside one. See
-[Developing Shows](development.md) for previews, warm builds and one-step shipping.
+PowerShell 7, Rust, Node, devctl and the installed release (for its libmpv) are
+required. `scripts/dev-shows.ps1` selects the current Shows worktree when run inside
+one. See [Developing Shows](development.md) for previews and warm builds.

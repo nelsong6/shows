@@ -1,59 +1,60 @@
 # Desktop distribution
 
-The launcher and NAS channel publisher keep installed desktop builds converged
-without running an executable from the network share.
+The player reaches every home PC the way the house's other apps do: at-update
+(`romaine-life/at-update`) installs each release this repository's `at-app.json`
+declares, and the player's own `update` command moves the PC onto it.
 
-## Publishing invariants
+## Release invariants
 
-- **P1. Immutable versions.** A version is published once under
-  `shows-app/versions/<version>` and is never overwritten.
-- **P2. Complete before visible.** The publisher stages the executable and
-  libmpv runtime, records their SHA-256 hashes and lengths, then moves the whole
-  bundle into `versions`. Only afterward does it replace the channel manifest.
-- **P3. Explicit channels.** `stable` and `dev` have independent manifests.
-  Computers opt into one channel through their shortcut.
-- **P4. Reproducible identity.** Stable publishes the bundle CI attached to a
-  numbered `v0.1.N` Forgejo release (pipeline-templates' release-version step),
-  versioned by that number, so the stable channel only ever carries a build CI
-  produced from `main`. The executable is stamped with the same number. Dev builds
-  are local, never numbered, and named `dev-<publication time>` so repeated builds
-  remain immutable.
-- **P5. Signed Windows binaries.** CI signs the desktop executable and libmpv with the
-  existing home code-signing identity, verifies Authenticode and its pinned
-  thumbprint, then archives the signed files. Manifests hash the signed bytes.
+- **R1. One build.** A release is the bundle CI built from `main` and attached to
+  a numbered `v0.1.N` Forgejo release (pipeline-templates' release-version step):
+  `shows-desktop-windows-amd64.exe` and `libmpv-2.dll`. The executable is stamped
+  with the same number. No PC runs a local build as its installed player.
+- **R2. Signed Windows binaries.** CI signs the desktop executable and libmpv with
+  the home code-signing identity, and at-update refuses a release whose programs
+  don't carry it, before anything is written.
+- **R3. The manifest ships with the release.** at-update reads `at-app.json` at
+  the release's tag, so a change to it takes effect with the release that carries
+  it. The repository's `app` topic is what makes the release suite deliver it.
 
 ## Installation invariants
 
-- **I1. Verify before selection.** Every file is copied into a staging directory
-  and checked against the manifest before the version becomes selectable.
-- **I2. Never replace a running binary.** Versions install into distinct local
-  directories under `%LOCALAPPDATA%\shows\versions`.
-- **I3. Atomic selection.** Launcher state is replaced only after verification
-  and installation succeed.
-- **I4. Recoverable failure.** If NAS access, copying, or verification fails and
-  a current version exists, the launcher starts that version. A first install
-  with no valid version fails explicitly.
-- **I5. Rollback retained.** Launcher state records both `current` and `previous`;
-  the previous version directory is not deleted during an update.
-- **I6. Local execution.** The selected executable starts from its local version
-  directory so video startup does not depend on executing binaries over SMB.
-- **I7. Independent terminal client.** Desktop bundles contain only
+- **I1. Every PC, every release.** The release suite runs at-update on every home
+  PC as the release publishes; a PC that was off catches up at its next logon or
+  resume. No PC is chosen by hand.
+- **I2. Never replace a running binary.** Each release installs into its own
+  `C:\Program Files\at-home\shows\<tag>`, and the `current` junction switches to
+  it. A release folder something still runs from is not pruned.
+- **I3. Local execution.** The player runs from that local folder, so video startup
+  does not depend on executing binaries over SMB. `current` is on PATH, so
+  `shows-desktop mark-watched` runs in any shell.
+- **I4. Independent terminal client.** The desktop release ships only
   `shows-desktop.exe` and `libmpv-2.dll`. The remote is built, signed and installed
-  by [its own repository](https://forgejo.romaine.life/nelsong6/shows-remote).
-  Desktop installation removes the retired `agents/<channel>.cmd` entry point
-  and its remote PATH entry; it never installs a client or agent. The new client
-  and player interoperate through protocol 1 despite independent release versions.
+  from [its own repository](https://forgejo.romaine.life/nelsong6/shows-remote);
+  it and the player interoperate through protocol 1 despite independent release
+  versions.
 
-## Automated updates
+## Moving a PC onto a release
 
-`publish-shows-channel.ps1 -WaitForRelease -InstallTargets local,upstairspc`
-waits for the exact CI release of main before publication, then updates the
-named PCs through existing SSH. An existing publication is reused only after
-its files match the downloaded artifact and it is still the selected channel.
-The installer uses PowerShell 7; no Windows PowerShell 5.1 launcher is retained.
-A running desktop closes through its resume-saving control and restarts in the
-interactive user session, opening paused on the database's place like any
-launch. A closed app stays closed. Closing releases the video, composition and
-WebView objects when the window's message loop ends, before the process exits,
-so the process ends on every graphics driver and the new copy can start.
-See [development-lifecycle.md](development-lifecycle.md).
+at-update runs `shows-desktop update <current>` from the new release, through the
+at server in the signed-in desktop, on each PC whose release changed
+(`desktop/src/update.rs`):
+
+- **U1. The viewing place is kept.** A player running from an installed release
+  closes through its window's own close, which records where it left the episode,
+  and the update waits for it to exit. It then starts again from `current`, where
+  it opens paused on the database's place like every launch; nothing is restored
+  from the old window. Closing releases the video, composition and WebView
+  objects when the window's message loop ends, before the process exits, so the
+  process ends on every graphics driver and the new copy can start.
+- **U2. A closed player stays closed.** With no player open, the update starts
+  nothing.
+- **U3. Development copies are left.** A player running from anywhere but an
+  installed release (`dev-shows.ps1 desktop`'s build) is not closed or restarted.
+- **U4. Bounded and logged.** A player that doesn't close within 15 seconds is left
+  running on its release and the update fails; a started player that doesn't open
+  its round, paused, within 30 seconds fails it. Every outcome is a line in
+  `shows.log`.
+- **U5. The NAS launcher is retired.** The update removes the launcher's install,
+  `%LOCALAPPDATA%\shows`, once nothing runs from it, and points a desktop
+  `Shows.lnk` that started the launcher at `current`'s player.

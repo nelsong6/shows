@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "apps": {
+    "shows": {
+      "assets": {
+        "shows-desktop-windows-amd64.exe": "shows-desktop.exe",
+        "libmpv-2.dll": "libmpv-2.dll"
+      },
+      "entry": "shows-desktop.exe",
+      "registers": {
+        "logs": [
+          "%APPDATA%\\shows\\shows.log"
+        ]
+      },
+      "handoff": {
+        "command": [
+          "update",
+          "{current}"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,448 @@
+//! `shows-desktop update <current>`: at-update's hand-off (`at-app.json`), run from the
+//! new release once at-update has switched `current` to it, on every PC it installs on.
+//!
+//! It moves this PC onto the release in `current`:
+//!
+//! 1. A player running from a release (at-update's, or the retired launcher's) is asked
+//!    to close the way its own close button closes it, which commits the resume position,
+//!    and is waited for. A development copy, or one already on this release, is left.
+//! 2. The retired launcher's install, `%LOCALAPPDATA%\shows` (its copied versions, channel
+//!    junctions and script), is removed once nothing runs from it.
+//! 3. A desktop shortcut that started that launcher is pointed at `current`'s player.
+//! 4. A player that was closed in step 1 is started again from `current`, and opens paused
+//!    on the database's place like any launch. A closed player stays closed.
+//!
+//! Each step's outcome goes to `shows.log`; at-update runs this in the background and reads
+//! no exit code.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, IPersistFile, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, IShellLinkW, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellLink,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+};
+use windows::core::{HSTRING, Interface, PWSTR, w};
+
+const ENTRY: &str = "shows-desktop.exe";
+/// How long a closing player has to save its place and exit.
+const CLOSE_WAIT: Duration = Duration::from_secs(15);
+/// How long the new copy has to open its round.
+const START_WAIT: Duration = Duration::from_secs(30);
+
+type Error = Box<dyn std::error::Error>;
+
+pub fn run(args: &[String]) -> Result<(), Error> {
+    let [current] = args else {
+        return Err("usage: shows-desktop update <at-update's current folder>".into());
+    };
+    let result = update(Path::new(current));
+    if let Err(e) = &result {
+        log::error!("update: {e}");
+    }
+    result
+}
+
+fn update(current: &Path) -> Result<(), Error> {
+    let entry = current.join(ENTRY);
+    let release = std::fs::canonicalize(&entry)
+        .map_err(|e| format!("{} can't be read: {e}", entry.display()))?;
+    let launcher = launcher_install();
+    log::info!("update: moving this PC onto {}", release.display());
+
+    let mut restart = false;
+    if let Some(running) = running_player()? {
+        match classify(&running.image, &release, &launcher) {
+            Copy::ThisRelease => log::info!("update: the open player already runs this release"),
+            Copy::Development => log::info!(
+                "update: the open player is a development copy ({}); left open",
+                running.image.display()
+            ),
+            Copy::Release => {
+                log::info!(
+                    "update: closing the open player ({})",
+                    running.image.display()
+                );
+                running.close()?;
+                restart = true;
+            }
+        }
+    }
+
+    // A failure here is logged and the rest goes on: the player still moves.
+    if let Err(e) = retire_launcher(&launcher) {
+        log::error!("update: {e}");
+    }
+    if let Err(e) = repoint_shortcut(&entry) {
+        log::error!("update: {e}");
+    }
+
+    if restart {
+        start(current, &entry)?;
+    }
+    Ok(())
+}
+
+/// The retired launcher's install folder (`scripts/launch-shows.ps1` until at-update).
+fn launcher_install() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").unwrap_or_default();
+    Path::new(&base).join("shows")
+}
+
+#[derive(Debug, PartialEq)]
+enum Copy {
+    /// The release being moved to: nothing to move.
+    ThisRelease,
+    /// An installed release (under one of `installs`): moved.
+    Release,
+    /// Anything else, such as `dev-shows.ps1 desktop`'s build: not the update's.
+    Development,
+}
+
+/// What the running player's image is. `image` and `release` are canonical; every
+/// at-update release of the app sits beside `release`, in the app's folder.
+fn classify(image: &Path, release: &Path, launcher: &Path) -> Copy {
+    if same_path(image, release) {
+        return Copy::ThisRelease;
+    }
+    let app = release.parent().and_then(Path::parent);
+    if app.is_some_and(|app| under(image, app)) || under(image, launcher) {
+        Copy::Release
+    } else {
+        Copy::Development
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+fn under(path: &Path, root: &Path) -> bool {
+    let (path, root) = (path.to_string_lossy(), root.to_string_lossy());
+    let root = root.trim_end_matches('\\');
+    path.len() > root.len() + 1
+        && path.is_char_boundary(root.len())
+        && path[..root.len()].eq_ignore_ascii_case(root)
+        && path[root.len()..].starts_with('\\')
+}
+
+struct Running {
+    hwnd: windows::Win32::Foundation::HWND,
+    process: HANDLE,
+    image: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.process) };
+    }
+}
+
+impl Running {
+    /// Closes the window as its close button does, and waits for the process to end.
+    fn close(&self) -> Result<(), Error> {
+        unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| format!("couldn't ask the open player to close: {e}"))?;
+        let waited = unsafe { WaitForSingleObject(self.process, CLOSE_WAIT.as_millis() as u32) };
+        if waited != WAIT_OBJECT_0 {
+            return Err(format!(
+                "the open player didn't close within {}s; it was left on {}",
+                CLOSE_WAIT.as_secs(),
+                self.image.display()
+            )
+            .into());
+        }
+        log::info!("update: the open player closed");
+        Ok(())
+    }
+}
+
+/// The player window this session has open, found by its window class.
+fn running_player() -> Result<Option<Running>, Error> {
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("shows-desktop"), None) }) else {
+        log::info!("update: no player is open");
+        return Ok(None);
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return Ok(None);
+    }
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| format!("the open player (process {pid}) can't be read: {e}"))?;
+    let mut buffer = [0u16; 32768];
+    let mut size = buffer.len() as u32;
+    let named = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+    };
+    // Owned from here, so the handle closes on every return.
+    let mut running = Running {
+        hwnd,
+        process,
+        image: PathBuf::new(),
+    };
+    named.map_err(|e| format!("the open player's program can't be read: {e}"))?;
+    let image = PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize]));
+    running.image = std::fs::canonicalize(&image).unwrap_or(image);
+    Ok(Some(running))
+}
+
+/// Removes the retired launcher's install. Its files are the launcher's alone: the
+/// player keeps its data in `%APPDATA%\shows`.
+fn retire_launcher(install: &Path) -> Result<(), Error> {
+    if !install.exists() {
+        return Ok(());
+    }
+    // remove_dir_all removes a junction (the launcher's channels) without entering it.
+    std::fs::remove_dir_all(install).map_err(|e| {
+        format!(
+            "the retired launcher's install {} wasn't removed: {e}",
+            install.display()
+        )
+    })?;
+    log::info!(
+        "update: removed the retired launcher's install {}",
+        install.display()
+    );
+    Ok(())
+}
+
+/// Whether a shortcut's arguments start the retired launcher.
+fn starts_launcher(arguments: &str) -> bool {
+    arguments.to_ascii_lowercase().contains("launch-shows.ps1")
+}
+
+/// Points the desktop's Shows shortcut, when it starts the retired launcher, at `entry`.
+fn repoint_shortcut(entry: &Path) -> Result<(), Error> {
+    let desktop = unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None)
+            .map_err(|e| format!("the desktop folder can't be found: {e}"))?;
+        let desktop = path.to_string();
+        CoTaskMemFree(Some(path.0 as *const _));
+        PathBuf::from(desktop.map_err(|e| format!("the desktop folder's name: {e}"))?)
+    };
+    let shortcut = desktop.join("Shows.lnk");
+    if !shortcut.exists() {
+        return Ok(());
+    }
+    if repoint(&shortcut, entry)? {
+        log::info!(
+            "update: {} now starts {}",
+            shortcut.display(),
+            entry.display()
+        );
+    }
+    Ok(())
+}
+
+/// Opens a shortcut for reading or rewriting.
+unsafe fn open_shortcut(
+    shortcut: &Path,
+) -> windows::core::Result<(IShellLinkW, IPersistFile, HSTRING)> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+    let file: IPersistFile = link.cast()?;
+    let name = HSTRING::from(shortcut.as_os_str());
+    file.Load(&name, STGM_READ)?;
+    Ok((link, file, name))
+}
+
+/// The shortcut's arguments.
+unsafe fn arguments(link: &IShellLinkW) -> windows::core::Result<String> {
+    let mut arguments = [0u16; 4096];
+    link.GetArguments(&mut arguments)?;
+    let end = arguments
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(arguments.len());
+    Ok(String::from_utf16_lossy(&arguments[..end]))
+}
+
+/// Points `shortcut` at `entry` when it starts the retired launcher; says whether it did.
+fn repoint(shortcut: &Path, entry: &Path) -> Result<bool, Error> {
+    let fail = |e: windows::core::Error| format!("{} wasn't repointed: {e}", shortcut.display());
+    unsafe {
+        let (link, file, name) = open_shortcut(shortcut).map_err(fail)?;
+        if !starts_launcher(&arguments(&link).map_err(fail)?) {
+            return Ok(false);
+        }
+        let folder = entry.parent().unwrap_or(entry);
+        link.SetPath(&HSTRING::from(entry.as_os_str()))
+            .map_err(fail)?;
+        link.SetArguments(&HSTRING::new()).map_err(fail)?;
+        link.SetWorkingDirectory(&HSTRING::from(folder.as_os_str()))
+            .map_err(fail)?;
+        link.SetIconLocation(&HSTRING::from(entry.as_os_str()), 0)
+            .map_err(fail)?;
+        file.Save(&name, true).map_err(fail)?;
+    }
+    Ok(true)
+}
+
+/// Starts the player from `current` and waits for it to open its round, paused.
+fn start(current: &Path, entry: &Path) -> Result<(), Error> {
+    let mut child = std::process::Command::new(entry)
+        .current_dir(current)
+        .spawn()
+        .map_err(|e| format!("the player wasn't started again: {e}"))?;
+    let deadline = Instant::now() + START_WAIT;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("the started player exited ({status}) as it opened").into());
+        }
+        if let Ok(status) = shows_control::Client::connect()
+            .and_then(|c| c.execute(&shows_control::Command::Status {}))
+            && shows_control::playback_ready(&status)
+        {
+            let paused = status["playback"]["paused"].as_bool() == Some(true);
+            if !paused {
+                return Err("the started player opened playing; it must open paused".into());
+            }
+            log::info!("update: the player is open again on this release, paused");
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the started player didn't open its round within {}s",
+                START_WAIT.as_secs()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELEASE: &str = r"C:\Program Files\at-home\shows\v0.1.40\shows-desktop.exe";
+
+    fn classify_image(image: &str) -> Copy {
+        classify(
+            Path::new(image),
+            Path::new(RELEASE),
+            Path::new(r"C:\Users\n\AppData\Local\shows"),
+        )
+    }
+
+    #[test]
+    fn the_release_being_moved_to_is_left_running() {
+        assert_eq!(classify_image(&RELEASE.to_uppercase()), Copy::ThisRelease);
+    }
+
+    #[test]
+    fn an_older_at_update_release_and_a_launcher_copy_are_moved() {
+        assert_eq!(
+            classify_image(r"C:\Program Files\at-home\shows\v0.1.39\shows-desktop.exe"),
+            Copy::Release
+        );
+        assert_eq!(
+            classify_image(r"C:\Users\n\AppData\Local\shows\versions\v0.1.30\shows-desktop.exe"),
+            Copy::Release
+        );
+    }
+
+    #[test]
+    fn a_development_build_is_not_the_updates() {
+        assert_eq!(
+            classify_image(r"D:\agents\build\shows\cargo\debug\shows-desktop.exe"),
+            Copy::Development
+        );
+        // A sibling folder that merely starts with the install's name is outside it.
+        assert_eq!(
+            classify_image(r"C:\Users\n\AppData\Local\shows-dev\shows-desktop.exe"),
+            Copy::Development
+        );
+    }
+
+    /// Writes a shortcut to `program` with `args`, as the launcher's installer did.
+    fn write_shortcut(path: &Path, program: &str, args: &str) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(program)).unwrap();
+            link.SetArguments(&HSTRING::from(args)).unwrap();
+            link.SetWorkingDirectory(&HSTRING::from(r"C:\Windows"))
+                .unwrap();
+            let file: IPersistFile = link.cast().unwrap();
+            file.Save(&HSTRING::from(path.as_os_str()), true).unwrap();
+        }
+    }
+
+    fn read_shortcut(path: &Path) -> (String, String, String) {
+        unsafe {
+            let (link, _, _) = open_shortcut(path).unwrap();
+            let mut folder = [0u16; 1024];
+            link.GetWorkingDirectory(&mut folder).unwrap();
+            let mut icon = [0u16; 1024];
+            let mut index = 0;
+            link.GetIconLocation(&mut icon, &mut index).unwrap();
+            let text =
+                |s: &[u16]| String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap()]);
+            (arguments(&link).unwrap(), text(&folder), text(&icon))
+        }
+    }
+
+    #[test]
+    fn the_launchers_desktop_shortcut_is_pointed_at_the_release() {
+        let dir = std::env::temp_dir().join(format!("shows-update-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("current").join(ENTRY);
+        let launcher = dir.join("Shows.lnk");
+        write_shortcut(
+            &launcher,
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r#"-NoProfile -ExecutionPolicy Bypass -File "C:\Users\n\AppData\Local\shows\launch-shows.ps1" -Channel stable -NasRoot "S:\shows-app""#,
+        );
+        let other = dir.join("Other.lnk");
+        let other_args = "-File other.ps1";
+        write_shortcut(&other, r"C:\Windows\notepad.exe", other_args);
+
+        assert!(repoint(&launcher, &entry).unwrap());
+        let (args, folder, icon) = read_shortcut(&launcher);
+        assert_eq!(args, "");
+        assert!(
+            same_path(Path::new(&folder), &dir.join("current")),
+            "{folder}"
+        );
+        assert!(same_path(Path::new(&icon), &entry), "{icon}");
+        // Already repointed: nothing more to do.
+        assert!(!repoint(&launcher, &entry).unwrap());
+
+        assert!(!repoint(&other, &entry).unwrap());
+        assert_eq!(read_shortcut(&other).0, other_args);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_shortcut_that_starts_the_launcher_is_repointed() {
+        assert!(starts_launcher(
+            r#"-NoProfile -ExecutionPolicy Bypass -File "C:\Users\n\AppData\Local\shows\Launch-Shows.ps1" -Channel stable"#
+        ));
+        assert!(!starts_launcher(""));
+    }
+}

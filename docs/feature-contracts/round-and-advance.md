@@ -204,7 +204,7 @@ Invariants:
   | `defer` | Defer (D1-D3), once the database took it. Offline it fails and leaves nothing. | Where it was pressed. |
   | `playlist_switch` | Another playlist chosen (L2). Choosing the playing one leaves nothing. | Where it was chosen. |
   | `round_reload` | Catch up (`/round/reload`). Offline it fails and leaves nothing. | Where it was pressed. |
-  | `close` | The window closed, an update's close (`install-shows-update.ps1`) included. | Where it closed. |
+  | `close` | The window closed, an update's close (`shows-desktop update`) included. | Where it closed. |
   | `player_error` | mpv ended the playing file with an error. | The last position mpv reported for it. |
 
 - **LV4. A leave is kept through an outage and never holds playback.** Like a

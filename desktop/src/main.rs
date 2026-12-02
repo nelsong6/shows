@@ -17,6 +17,7 @@ mod info;
 mod logging;
 mod mpv;
 mod player;
+mod update;
 mod webserver;
 
 use std::sync::{Arc, mpsc::sync_channel};
@@ -158,6 +159,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("mark-watched") {
         return mark_watched(&args[1..]);
+    }
+    // `shows-desktop update <current>`: at-update's hand-off (update.rs). It closes the
+    // running player, so it runs before the guard.
+    if args.first().map(String::as_str) == Some("update") {
+        return update::run(&args[1..]);
     }
 
     // Single-instance guard. A second local copy would race the player + control

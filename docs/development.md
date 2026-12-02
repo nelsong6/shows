@@ -3,15 +3,14 @@
 Preview changes before opening a PR. Release packaging happens after iteration,
 not between each edit and trying it.
 
-From a Shows worktree, use `shows-dev` (installed with
-`scripts/install-shows-launcher.ps1 -DevelopmentRepo D:\repos\shows`), or invoke
-`scripts/dev-shows.ps1` directly. The command detects the current Shows worktree.
+From a Shows worktree, run `scripts/dev-shows.ps1`. It detects the current Shows
+worktree.
 
 ```powershell
-shows-dev ui -Target upstairspc
-shows-dev desktop
-shows-dev test
-shows-dev stop
+.\scripts\dev-shows.ps1 ui -Target upstairspc
+.\scripts\dev-shows.ps1 desktop
+.\scripts\dev-shows.ps1 test
+.\scripts\dev-shows.ps1 stop
 ```
 
 ## UI edits
@@ -66,34 +65,22 @@ the managed preview. They do not embed `frontend/dist`, so Rust debugging needs
 no frontend build. Releases always embed assets and reject `SHOWS_DEV_URL`.
 `SHOWS_DIST_DIR` and the fixed-path release-copy smoke script are retired.
 
-`desktop` needs the current installed Shows bundle for libmpv. It gracefully
+`desktop` takes libmpv from the release at-update installed on this PC. It gracefully
 restarts its own preview before rebuilding and refuses to replace a separate
 local player. The supervisor owns both Vite and its
-native child. `shows-dev stop` requests a graceful native close before stopping
+native child. `dev-shows.ps1 stop` requests a graceful native close before stopping
 the environment, preserving the normal resume transaction.
 
-## Shipping once
+## Shipping
 
 After local verification, open the PR. UI-only PRs run frontend checks without
-Rust compilation. Rust/script PRs run debug workspace and installation checks.
-Only main (or an explicit package dispatch) builds the release bundle. Build
-identity is set for both optimized tests and compilation, avoiding a second
-workspace recompilation just to add version metadata.
+Rust compilation. Rust PRs run the debug workspace tests. Only main builds the
+release bundle. Build identity is set for both optimized tests and compilation,
+avoiding a second workspace recompilation just to add version metadata.
 
-After CI passes and the PR merges:
-
-```powershell
-shows-dev ship -Target upstairspc
-```
-
-This waits for the exact main release, publishes it through the existing NAS
-channel publisher, and installs it locally and on the target. It reuses existing
-SSH and an on-demand interactive user task, so an update reaches the actual TV
-session rather than a hidden SSH desktop. A running player closes gracefully
-and reopens paused on the database's place, like any launch; a closed player
-stays closed. The owned task registration is removed after the result is recorded.
-Timeouts and failed releases/installations fail explicitly.
-
-Publication retries verify the immutable existing files against the CI artifact
-and selected channel before proceeding with installation. Stable still ships
-only CI's main build; previews never replace stable binaries.
+Merging is the last step: main's release reaches every home PC through at-update,
+which installs it and runs the player's `update` command, so an open player closes
+gracefully and reopens paused on the database's place, like any launch, and a
+closed player stays closed. See
+[desktop-distribution.md](feature-contracts/desktop-distribution.md). Previews
+never replace the installed release.

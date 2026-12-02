@@ -48,7 +48,8 @@ desktop/              shows-desktop; Windows shell and the only unsafe code
 frontend/             Vite, React, and TypeScript overlay
 docs/
   feature-contracts/  durable behavior and UI contracts
-scripts/              NAS channel publisher, launcher, release install, and audits
+at-app.json           at-update's manifest: how every home PC installs a release
+scripts/              development loop and library audit
 ```
 
 The root Go module and stale README descriptions are historical residue; do not infer a currently deployed Go API from them. Verify architecture against the Cargo workspace and the feature contracts.
@@ -94,7 +95,7 @@ Map the NAS share as `S:` by hostname:
 New-PSDrive -Name S -PSProvider FileSystem -Root "\\NelsonNAS\files" -Persist
 ```
 
-The library normally expects show roots under `S:\Group-Nelson`. See `docs/new-computer-setup.md` for launcher, channel publishing, database, and file-cache checks.
+The library normally expects show roots under `S:\Group-Nelson`. See `docs/new-computer-setup.md` for install, database, and file-cache checks.
 
 ## Build and local testing
 
@@ -118,18 +119,14 @@ Keep debug output warm across worktrees in `D:\agents\build\shows\cargo` (overri
 compilation is not an edit-preview step on nelsonpc.
 
 PRs run the workspace's debug tests and, when its inputs change, the release build,
-which runs the overlay's tests; main produces the optimized, embedded release bundle. After CI and merge, publish and install the exact main release
-on this PC and the TV in one operation:
+which runs the overlay's tests; main produces the optimized, embedded release bundle.
+Merging ships: at-update installs main's release on every home PC (see Release).
 
-```powershell
-.\scripts\dev-shows.ps1 ship -Target upstairspc
-```
-
-Every build opens paused on the database's place. The update command restarts a
-running TV in its interactive Windows session, where it opens paused like any
-launch, and leaves a closed app closed. Stable
-remains the hash-verified CI artifact; preview code never replaces it.
+Every build opens paused on the database's place. The player's `update` command,
+which at-update runs on each PC, restarts a running player in its interactive
+Windows session, where it opens paused like any launch, and leaves a closed app
+closed. Preview code never replaces the installed release.
 
 ## Release
 
-CI comes from pipeline-templates' suites (this repository's entry in its `fleet.json`). The release builds on Windows, where `desktop/build.rs` embeds the React distribution, signs the desktop and `libmpv-2.dll` (the mpv build `release/dependencies.json` names by address and SHA-256, downloaded through Artifact Keeper), and publishes them in a Forgejo Release as `shows-desktop-windows-amd64.exe` and `libmpv-2.dll`, which `scripts/publish-shows-channel.ps1` puts in the channel as `shows-desktop.exe` and `libmpv-2.dll`. The independent remote is never compiled or bundled here. The desktop is not deployed to AKS.
+CI comes from pipeline-templates' suites, selected by this repository's topics (infra-bootstrap's `tofu/forgejo-repositories.tf`). The release builds on Windows, where `desktop/build.rs` embeds the React distribution, signs the desktop and `libmpv-2.dll` (the mpv build `release/dependencies.json` names by address and SHA-256, downloaded through Artifact Keeper), and publishes them in a Forgejo Release as `shows-desktop-windows-amd64.exe` and `libmpv-2.dll`. The `app` topic has the release suite run at-update on every home PC, which installs them as `at-app.json` declares, as `shows-desktop.exe` and `libmpv-2.dll` in `C:\Program Files\at-home\shows\<tag>`, and runs `shows-desktop update` to move the PC onto it (`docs/feature-contracts/desktop-distribution.md`). The independent remote is never compiled or bundled here. The desktop is not deployed to AKS.
