@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod engine;
+pub mod leaves;
 pub mod ordering;
 pub mod pending;
 pub mod playlist;

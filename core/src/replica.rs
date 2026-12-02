@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::{self, Episode, Show};
+use crate::leaves::{LeaveReason, PlaybackLeave};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS shows (
@@ -73,6 +74,33 @@ CREATE TABLE IF NOT EXISTS episode_playback_preferences (
   audio_track    TEXT,
   updated_at     TEXT NOT NULL
 );
+-- Every time playback left an episode, for troubleshooting and recovering a
+-- place a bug lost (round-and-advance.md, Leaves). Append-only: the
+-- triggers below refuse every update and every delete but the 3 GB cap's
+-- prune of the oldest rows. Not part of the shared revision, since nothing
+-- on screen reads it.
+CREATE TABLE IF NOT EXISTS playback_leaves (
+  id            TEXT PRIMARY KEY,
+  episode_id    TEXT NOT NULL,
+  show_id       TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  playlist      TEXT NOT NULL,
+  position      REAL,
+  duration      REAL,
+  reason        TEXT NOT NULL,
+  computer      TEXT NOT NULL,
+  left_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_playback_leaves_episode ON playback_leaves(episode_id, left_at);
+CREATE TRIGGER IF NOT EXISTS playback_leaves_append_only_update BEFORE UPDATE ON playback_leaves BEGIN
+  SELECT RAISE(ABORT, 'playback_leaves is append-only');
+END;
+-- The one delete allowed is the size cap's own prune, which holds this meta
+-- key for the length of its transaction.
+CREATE TRIGGER IF NOT EXISTS playback_leaves_append_only_delete BEFORE DELETE ON playback_leaves
+  WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key='playback_leaves_pruning') BEGIN
+  SELECT RAISE(ABORT, 'playback_leaves is append-only');
+END;
 INSERT OR IGNORE INTO meta(key, value) VALUES('revision', '0');
 CREATE TRIGGER IF NOT EXISTS shows_revision_insert AFTER INSERT ON shows BEGIN
   UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
@@ -139,8 +167,39 @@ pub type DbResult<T> = Result<T, DbError>;
 /// A round_queue row: episode_id, show_id, play_order, state, playlist, updated_at, dirty.
 pub type RoundQueueRow = (String, String, i32, String, String, String, i32);
 
+/// The navigate-away record's size cap (contract "Leaves"): 3 GB, held as a
+/// row count so measuring it is two index lookups rather than a scan of the
+/// table over the network share.
+pub const LEAVES_CAP_BYTES: i64 = 3_000_000_000;
+
+/// What one `playback_leaves` row takes on disk, its two indexes included,
+/// rounded up from the measurement in the test
+/// `a_leave_row_takes_no_more_than_the_cap_assumes` (dbstat over realistic
+/// rows measured 434 bytes), so the 6 million row cap keeps the table under
+/// [`LEAVES_CAP_BYTES`].
+pub const LEAVE_ROW_BYTES: i64 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaveCap {
+    /// Rows kept; past it the oldest go first.
+    pub max_rows: i64,
+    /// The cap is checked when a new row's rowid is a multiple of this, never
+    /// on any other write.
+    pub check_every: i64,
+}
+
+impl Default for LeaveCap {
+    fn default() -> LeaveCap {
+        LeaveCap {
+            max_rows: LEAVES_CAP_BYTES / LEAVE_ROW_BYTES,
+            check_every: 1000,
+        }
+    }
+}
+
 pub struct Replica {
     path: String,
+    leave_cap: Mutex<LeaveCap>,
     /// `None` while the database can't be reached: calls then fail at once
     /// instead of waiting on the network, and [`Replica::revision`] reconnects.
     connection: Mutex<Option<Connection>>,
@@ -204,6 +263,7 @@ impl Replica {
         let opened = open_connection(path, OpenFlags::default());
         let replica = Replica {
             path: path.to_string(),
+            leave_cap: Mutex::new(LeaveCap::default()),
             connection: Mutex::new(None),
             reachable: AtomicBool::new(false),
             last_failure: Mutex::new(None),
@@ -585,6 +645,74 @@ impl Replica {
                 params![episode_id, value, now],
             )?;
             Ok(())
+        })
+    }
+
+    /// Append one leave (contract "Leaves"). Landing the same leave again
+    /// changes nothing: its id is already there. Every
+    /// [`LeaveCap::check_every`]th row also holds the table to its cap.
+    pub fn record_leave(&self, leave: &PlaybackLeave) -> DbResult<()> {
+        let cap = *lock(&self.leave_cap);
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let added = tx.execute(
+                "INSERT OR IGNORE INTO playback_leaves(id,episode_id,show_id,relative_path,playlist,position,duration,reason,computer,left_at) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    leave.id,
+                    leave.episode_id,
+                    leave.show_id,
+                    leave.relative_path,
+                    leave.playlist,
+                    leave.position,
+                    leave.duration,
+                    leave.reason.as_str(),
+                    leave.computer,
+                    leave.left_at
+                ],
+            )?;
+            if added == 1 && tx.last_insert_rowid() % cap.check_every == 0 {
+                prune_leaves(&tx, cap.max_rows)?;
+            }
+            tx.commit()
+        })
+    }
+
+    /// Hold `playback_leaves` to a smaller cap, for tests.
+    #[cfg(test)]
+    pub fn set_leave_cap_for_test(&self, cap: LeaveCap) {
+        *lock(&self.leave_cap) = cap;
+    }
+
+    /// Every leave of an episode, oldest first.
+    pub fn leaves(&self, episode_id: &str) -> DbResult<Vec<PlaybackLeave>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id,episode_id,show_id,relative_path,playlist,position,duration,reason,computer,left_at \
+                 FROM playback_leaves WHERE episode_id=?1 ORDER BY left_at, rowid",
+            )?;
+            stmt.query_map(params![episode_id], |r| {
+                let reason: String = r.get(7)?;
+                Ok(PlaybackLeave {
+                    id: r.get(0)?,
+                    episode_id: r.get(1)?,
+                    show_id: r.get(2)?,
+                    relative_path: r.get(3)?,
+                    playlist: r.get(4)?,
+                    position: r.get(5)?,
+                    duration: r.get(6)?,
+                    reason: LeaveReason::parse(&reason).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            7,
+                            rusqlite::types::Type::Text,
+                            format!("unknown leave reason {reason:?}").into(),
+                        )
+                    })?,
+                    computer: r.get(8)?,
+                    left_at: r.get(9)?,
+                })
+            })?
+            .collect()
         })
     }
 
@@ -1127,6 +1255,34 @@ fn mark_playing(
         "UPDATE round_queue SET updated_at=?1, dirty=0 WHERE playlist=?2",
         params![now, playlist],
     )?;
+    Ok(())
+}
+
+/// Drop the oldest-landed leaves past `max_rows`. Rows are only ever appended
+/// and pruned from the oldest end, so their rowids run without gaps and the
+/// count is the span from the first to the last, read from the rowid index.
+fn prune_leaves(tx: &rusqlite::Transaction<'_>, max_rows: i64) -> DbResult<()> {
+    let (first, last): (Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT MIN(rowid), MAX(rowid) FROM playback_leaves",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else {
+        return Ok(());
+    };
+    if last - first < max_rows {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('playback_leaves_pruning', '1')",
+        [],
+    )?;
+    let pruned = tx.execute(
+        "DELETE FROM playback_leaves WHERE rowid <= ?1",
+        params![last - max_rows],
+    )?;
+    tx.execute("DELETE FROM meta WHERE key='playback_leaves_pruning'", [])?;
+    log::info!("playback_leaves over its cap of {max_rows} rows: pruned the oldest {pruned}");
     Ok(())
 }
 
@@ -1889,5 +2045,151 @@ mod tests {
         std::fs::create_dir(moved.parent().unwrap()).unwrap();
         std::fs::rename(&path, &moved).unwrap();
         assert_eq!(early.revision(), Ok(revision));
+    }
+
+    // ── playback leaves ──────────────────────────────────────────────
+    fn leave(id: &str, episode_id: &str) -> PlaybackLeave {
+        PlaybackLeave {
+            id: id.into(),
+            episode_id: episode_id.into(),
+            show_id: "s1".into(),
+            relative_path: format!("{episode_id}.mkv"),
+            playlist: "nelson".into(),
+            position: Some(612.5),
+            duration: Some(1320.0),
+            reason: LeaveReason::Skip,
+            computer: "NELSONPC".into(),
+            left_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    fn leave_ids(r: &Replica) -> Vec<String> {
+        r.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT id FROM playback_leaves ORDER BY rowid")?;
+            stmt.query_map([], |row| row.get(0))?.collect()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_leave_lands_once_however_often_it_is_applied() {
+        let r = Replica::new(":memory:");
+        seed(&r);
+        let left = leave("l1", "a");
+        r.record_leave(&left).unwrap();
+        r.record_leave(&left).unwrap();
+        assert_eq!(r.leaves("a").unwrap(), [left]);
+        assert!(r.leaves("b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_leave_is_never_updated_or_deleted_by_anything_else() {
+        let r = Replica::new(":memory:");
+        seed(&r);
+        r.record_leave(&leave("l1", "a")).unwrap();
+        let refused = |sql: &str| {
+            let e = r
+                .with_conn(|conn| conn.execute(sql, []).map(|_| ()))
+                .unwrap_err();
+            assert!(e.to_string().contains("append-only"), "{sql}: {e}");
+        };
+        refused("UPDATE playback_leaves SET position=0");
+        refused("DELETE FROM playback_leaves");
+        // Starting a show over, which clears its history, keeps its leaves.
+        r.mark_show_unwatched("s1").unwrap();
+        assert_eq!(leave_ids(&r), ["l1"]);
+    }
+
+    #[test]
+    fn past_its_cap_the_oldest_leaves_go_first() {
+        let r = Replica::new(":memory:");
+        seed(&r);
+        r.set_leave_cap_for_test(LeaveCap {
+            max_rows: 5,
+            check_every: 3,
+        });
+        for i in 1..=10 {
+            r.record_leave(&leave(&format!("l{i:02}"), "a")).unwrap();
+        }
+        // Checked at the 3rd, 6th and 9th rows: the 9th left 5..=9, the 10th
+        // came after.
+        assert_eq!(leave_ids(&r), ["l05", "l06", "l07", "l08", "l09", "l10"]);
+        // The prune's permission ended with it.
+        let e = r
+            .with_conn(|conn| conn.execute("DELETE FROM playback_leaves", []).map(|_| ()))
+            .unwrap_err();
+        assert!(e.to_string().contains("append-only"), "{e}");
+    }
+
+    #[test]
+    fn a_leave_row_takes_no_more_than_the_cap_assumes() {
+        // Realistic rows: UUIDs, a long file name, the stored time format.
+        let r = Replica::new(":memory:");
+        let rows = 5000;
+        for _ in 0..rows {
+            r.record_leave(&PlaybackLeave {
+                id: Uuid::new_v4().to_string(),
+                episode_id: Uuid::new_v4().to_string(),
+                show_id: Uuid::new_v4().to_string(),
+                relative_path: r"Season 05\Star Trek - Deep Space Nine - S05E14 - In the Cards [Bluray-1080p].mkv".into(),
+                playlist: "background".into(),
+                position: Some(1234.567),
+                duration: Some(2652.48),
+                reason: LeaveReason::PlaylistSwitch,
+                computer: "UPSTAIRSPC".into(),
+                left_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        }
+        let bytes: i64 = r
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT SUM(pgsize) FROM dbstat WHERE name IN \
+                     ('playback_leaves','idx_playback_leaves_episode','sqlite_autoindex_playback_leaves_1')",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        let per_row = bytes / rows;
+        println!("a playback_leaves row takes {per_row} bytes");
+        assert!(per_row <= LEAVE_ROW_BYTES, "{per_row} bytes per row");
+    }
+
+    #[test]
+    fn a_database_from_before_leaves_gains_the_table_and_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shows.db");
+        {
+            // The schema as it stood before this table, with a watched episode.
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE shows (id TEXT PRIMARY KEY, playlist TEXT NOT NULL, name TEXT NOT NULL, \
+                   root_path TEXT NOT NULL, date_added TEXT, removed_at TEXT, updated_at TEXT NOT NULL, \
+                   dirty INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE episodes (id TEXT PRIMARY KEY, show_id TEXT NOT NULL, relative_path TEXT NOT NULL, \
+                   position INTEGER NOT NULL, watched_at TEXT, resume_pos REAL, updated_at TEXT NOT NULL, \
+                   dirty INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE watch_history (id TEXT PRIMARY KEY, show_id TEXT NOT NULL, episode_id TEXT NOT NULL, \
+                   relative_path TEXT, played_at TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO meta VALUES('revision', '41');
+                 INSERT INTO shows VALUES('s1','nelson','S1','D:\\A',NULL,NULL,'2026-01-01T00:00:00Z',0);
+                 INSERT INTO episodes VALUES('a','s1','a.mkv',0,'2026-01-02T00:00:00Z',NULL,'2026-01-02T00:00:00Z',0);
+                 INSERT INTO episodes VALUES('b','s1','b.mkv',1,NULL,812.0,'2026-01-02T00:00:00Z',0);
+                 INSERT INTO watch_history VALUES('h1','s1','a','a.mkv','2026-01-02T00:00:00Z',0);",
+            )
+            .unwrap();
+        }
+
+        let r = Replica::new(path.to_str().unwrap());
+
+        assert_eq!(r.revision().unwrap(), 41);
+        assert_eq!(r.resume_pos("b").unwrap(), Some(812.0));
+        assert_eq!(r.show_history("s1").unwrap().len(), 1);
+        r.record_leave(&leave("l1", "b")).unwrap();
+        assert_eq!(r.leaves("b").unwrap().len(), 1);
+        // Recording a leave is not a library change other computers refresh for.
+        assert_eq!(r.revision().unwrap(), 41);
     }
 }

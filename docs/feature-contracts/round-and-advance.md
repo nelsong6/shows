@@ -64,13 +64,14 @@ A skip keeps the episode's spot: the playback position it was pressed at becomes
 
 The NAS SQLite database is authoritative and is opened directly by every app.
 There is no local database replica, dirty-row preference, push, pull, or merge.
-The only local write path is the pending-watch list under
-[Database outages](#database-outages).
+The only local write paths are the pending lists of watched marks and leaves
+under [Database outages](#database-outages).
 
 ### Authoritative database ordering
 
 - Every state mutation commits to the shared database before the control returns,
-  except a watched mark during an outage, which waits in the pending list.
+  except a watched mark or a leave during an outage, which waits in its pending
+  list.
 - SQLite serializes competing writers. If two apps update the same field, the
   last committed statement is the visible value.
 - Reads are never served from an independently-owned database copy. An edit made
@@ -110,7 +111,8 @@ The database is on a network share, and Windows gives up an open file's handle f
 - **O4. Drift between computers reconciles on return, and need not be perfect.** Each computer keeps playing its loaded round. If both play the same episode, I3 settles it. Anything else drift produces, such as another computer starting a new round meanwhile, is accepted.
 - **O5. A round boundary waits.** A loaded round plays on from the local cache, but the next round can only come from the database, and waiting marks land before it is picked. The runner holds in `fetching` with the message "waiting for the NAS database", and starts again when it returns. A failed read is never read as an empty playlist: `drained` means the database said so. The same hold covers starting the app with the NAS down.
 - **O6. Everything else fails explicitly.** Skip, previous and Play Show work offline; Play Show navigates the loaded round. Defer and the library routes answer 503 `database_unavailable` with a message. A file loaded offline plays from the start with default tracks, a changed track or volume applies but isn't saved, and resume positions aren't saved until the database returns.
-- **O7. The outage is visible.** `database.reachable`, `database.error` and `database.pending_watches` are on the status feed, the overlay shows an alert, and the player shows a message on the video when the database goes and when it returns. See [desktop-status.md](desktop-status.md).
+- **O7. The outage is visible.** `database.reachable`, `database.error`, `database.pending_watches` and `database.pending_leaves` are on the status feed, the overlay shows an alert, and the player shows a message on the video when the database goes and when it returns. See [desktop-status.md](desktop-status.md).
+- **O8. Leaves wait like marks.** A leave during an outage waits in `pending-leaves-<database hash>.jsonl` beside the marks' list and lands, with the time it happened, when the database returns (LV4).
 
 ## Defer: swap a show's next pick
 
@@ -158,6 +160,75 @@ Invariants:
 - **L3. A switch reloads at once.** The loaded round is interrupted and the next round is read for the new playlist, as `/round/reload` does. Nothing is marked watched.
 - **L4. Nothing to play waits for a switch.** A drained playlist, a round that can't be read, and a round with no playable media wait for another playlist to be chosen or a catch-up, not for a restart.
 - **L5. A moved show leaves its old round.** A round being loaded skips entries whose show is no longer in that playlist.
+
+## Leaves: where playback left each episode
+
+Every time playback leaves an episode that loaded, one row is appended to the
+`playback_leaves` table in the shared database (`shows.db`). It is there for
+troubleshooting and for recovering a place a bug lost: an episode's
+`resume_pos` is one value that other paths change (a natural end clears it,
+each save of the place overwrites it, Mark Unwatched clears it), and the leaves
+keep every place it was left.
+
+| Column | What |
+| --- | --- |
+| `id` | The leave's own id (a UUID), so landing it twice adds one row. |
+| `episode_id`, `show_id` | The episode left and its show. |
+| `relative_path`, `playlist` | The episode's file within its show, and the playlist whose round it played in, as they were then. |
+| `position`, `duration` | Seconds into the episode it was left at, and its length, when the player knew them. |
+| `reason` | Why it was left (LV3). |
+| `computer` | The computer it was playing on (`COMPUTERNAME`). |
+| `left_at` | When, in UTC. |
+
+Invariants:
+
+- **LV1. One row per departure.** A row is written when the loaded file is left,
+  and each load is left once: a stray end of file after a skip or defer adds
+  nothing. Saving the place (the periodic save and the save on close) writes no
+  row, so a long watch is one row however many saves it had. A file that failed
+  to load was never playing and leaves no row.
+- **LV2. Append-only.** Nothing in normal operation updates or deletes a row: the
+  table's triggers refuse every `UPDATE` and every `DELETE` except the cap's
+  (LV5). Mark Unwatched, a rescan's extras cleanup and removing a show leave the
+  show's leaves in place. A leave doesn't move the shared revision, since nothing
+  on screen reads it.
+- **LV3. Every way playback leaves a loaded episode records its reason.** Each
+  control records the position the player held when it was pressed.
+
+  | `reason` | When | `position` |
+  | --- | --- | --- |
+  | `natural_end` | The file played to its end (A1). | Its length. |
+  | `skip` | The `n` skip (I7), once its mark is recorded. | Where it was pressed. |
+  | `previous` | The `p` step back (P1). At the round's first entry it does nothing and leaves nothing. | Where it was pressed. |
+  | `play_show` | Play Show on another show in the round (M2). On the show already playing it leaves nothing. | Where it was pressed. |
+  | `defer` | Defer (D1-D3), once the database took it. Offline it fails and leaves nothing. | Where it was pressed. |
+  | `playlist_switch` | Another playlist chosen (L2). Choosing the playing one leaves nothing. | Where it was chosen. |
+  | `round_reload` | Catch up (`/round/reload`). Offline it fails and leaves nothing. | Where it was pressed. |
+  | `close` | The window closed, an update's close (`install-shows-update.ps1`) included. | Where it closed. |
+  | `player_error` | mpv ended the playing file with an error. | The last position mpv reported for it. |
+
+- **LV4. A leave is kept through an outage and never holds playback.** Like a
+  watched mark (O2), it is appended to the local `pending-leaves-<database hash>.jsonl`
+  first, then applied at once if the database answers, otherwise when it
+  returns (O3) or at the next start. If the local list can't be written the
+  leave goes straight to the database; only when both fail is it lost, logged at
+  error level. Playback moves on either way: a leave is a record, not a gate.
+- **LV5. The table is capped at 3 GB, the oldest rows going first.** The cap is
+  held as a row count, 6 million rows: 3 GB over 500 bytes a row, rounded up
+  from 434 bytes measured with SQLite's `dbstat` over realistic rows, indexes
+  included (the test `a_leave_row_takes_no_more_than_the_cap_assumes` fails if a
+  row outgrows the assumption). The count is the span of the table's rowids,
+  read from its index, and it is checked only when a new row's rowid is a
+  multiple of 1000, inside that row's transaction, so no other write pays for it.
+  Past the cap the oldest-landed rows are deleted, the one delete LV2 allows.
+- **LV6. It is backed up with the database.** The table lives in `shows.db`
+  itself, so nas-backup's nightly `shows` job (a SQLite `.backup` kept locally
+  and on pCloud) copies it with everything else.
+
+What records no leave: the app killed or crashing (the periodic save's
+`resume_pos` is then the only place kept), and a file mpv reloads on its own.
+A load that replaces a file whose leave wasn't recorded logs a warning naming
+it, so a path missing from LV3 shows in the log.
 
 ## Advance timing (per-episode)
 

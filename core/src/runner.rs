@@ -26,6 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::engine;
+use crate::leaves::{LeaveLog, LeaveReason, PlaybackLeave};
 use crate::pending::{PendingWatch, PendingWatches};
 use crate::playlist::PlaylistChoice;
 use crate::replica::{DbResult, Replica};
@@ -128,6 +129,8 @@ pub trait PlayerOps: Send + Sync {
     fn skip(&self);
     fn previous(&self);
     fn time_pos(&self) -> Option<f64>;
+    /// The loaded file's length in seconds.
+    fn duration(&self) -> Option<f64>;
     fn seek_absolute(&self, seconds: f64);
     fn set_sub(&self, sid: &str);
     fn set_audio(&self, aid: &str);
@@ -377,6 +380,17 @@ pub struct Callbacks {
     pub on_playlist: Option<OnPlaylist>,
 }
 
+/// The file that loaded last and hasn't been left yet: the one a leave
+/// records (contract "Leaves"). Taking it is what makes one load one row.
+struct Visit {
+    entry: RoundEntry,
+    /// Its place in the loaded round, as mpv reported at the load.
+    index: usize,
+    /// Its length, read at the load: by the end of a file mpv may already be
+    /// opening the next one.
+    duration: Option<f64>,
+}
+
 struct Inner {
     round: Option<Vec<RoundEntry>>,
     pos: usize,
@@ -387,11 +401,14 @@ struct Inner {
     /// [`Runner::save_resume`] writes only when playback here has moved from
     /// it, so an idle window never overwrites another computer's progress.
     resume_seen: Option<(String, f64)>,
+    visit: Option<Visit>,
 }
 
 pub struct Runner {
     replica: Arc<Replica>,
     pending: Arc<PendingWatches>,
+    /// Where playback left each episode, on its way to the database.
+    leaves: Arc<LeaveLog>,
     /// Whether the last [`Runner::check_database`] reached the database.
     database_seen: AtomicBool,
     player: Arc<dyn PlayerOps>,
@@ -411,6 +428,7 @@ impl Runner {
     pub fn new(
         replica: Arc<Replica>,
         pending: Arc<PendingWatches>,
+        leaves: Arc<LeaveLog>,
         player: Arc<dyn PlayerOps>,
         choice: Arc<PlaylistChoice>,
         stop: Arc<StopFlag>,
@@ -419,6 +437,7 @@ impl Runner {
         Runner {
             replica,
             pending,
+            leaves,
             database_seen: AtomicBool::new(true),
             player,
             choice,
@@ -433,6 +452,7 @@ impl Runner {
                 playing: None,
                 loaded_any: false,
                 resume_seen: None,
+                visit: None,
             }),
         }
     }
@@ -542,6 +562,7 @@ impl Runner {
     /// them would offer episodes that have already been watched.
     fn next_round_from_db(&self) -> DbResult<(Option<String>, Vec<RoundEntry>, usize)> {
         self.apply_pending()?;
+        self.apply_pending_leaves();
         let Some(playlist) = self.resolve_playlist()? else {
             return Ok((None, vec![], 0));
         };
@@ -604,6 +625,7 @@ impl Runner {
             return ControlOutcome::applied("playlist_selected", format!("already playing {name}"));
         }
         self.save_resume();
+        self.leave_now(LeaveReason::PlaylistSwitch);
         log::info!("playlist selected: {name}");
         self.reloads.fetch_add(1, Ordering::SeqCst);
         self.stop.wake();
@@ -643,6 +665,7 @@ impl Runner {
             if self.pending.count() > 0 {
                 let _ = self.apply_pending();
             }
+            self.apply_pending_leaves();
         } else {
             let waiting = self.pending.count();
             self.reconcile();
@@ -655,6 +678,7 @@ impl Runner {
 
     /// Catch the database up with what happened while it was gone.
     fn reconcile(&self) {
+        self.apply_pending_leaves();
         if self.apply_pending().is_err() {
             return;
         }
@@ -699,6 +723,7 @@ impl Runner {
                 format!("{} was not skipped: {e}", cur.show_name),
             );
         }
+        self.leave_now(LeaveReason::Skip);
         self.player.skip();
         let _ = self.apply_pending();
         ControlOutcome::applied("skipped", format!("skipped {}", cur.show_name))
@@ -713,6 +738,12 @@ impl Runner {
     pub fn previous(&self) -> ControlOutcome {
         if self.current().is_none() {
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
+        }
+        // At the round's first entry mpv's weak step back does nothing, so
+        // nothing is left.
+        let at_first = matches!(&self.inner.lock().unwrap().visit, Some(v) if v.index == 0);
+        if !at_first {
+            self.leave_now(LeaveReason::Previous);
         }
         self.player.previous();
         ControlOutcome::applied("previous", "stepped back")
@@ -734,6 +765,7 @@ impl Runner {
             );
         }
         log::info!("round reload requested");
+        self.leave_now(LeaveReason::RoundReload);
         // Before the interrupt, so the loaded round's status can't land first.
         if let Some(cb) = &self.cb.on_status {
             cb("fetching", "reloading the round from the NAS database");
@@ -781,6 +813,7 @@ impl Runner {
         {
             log::warn!("deferred entry state not saved: {e}");
         }
+        self.leave_now(LeaveReason::Defer);
         self.player.skip();
         ControlOutcome::applied("deferred", format!("deferred {show_name}"))
     }
@@ -801,6 +834,11 @@ impl Runner {
         };
 
         if let Some(idx) = existing_pos {
+            // Play Show on the show already playing leaves nothing.
+            let elsewhere = matches!(&self.inner.lock().unwrap().visit, Some(v) if v.index != idx);
+            if elsewhere {
+                self.leave_now(LeaveReason::PlayShow);
+            }
             // The selected file's load moves `playing` to it (M3).
             self.player.set_playlist_pos(idx);
             ControlOutcome::applied("playing_selected_show", format!("selected show {show_id}"))
@@ -860,10 +898,24 @@ impl Runner {
         let Some(cur) = self.current() else {
             return;
         };
+        let duration = self.player.duration();
         {
             let mut inner = self.inner.lock().unwrap();
             inner.playing = Some(cur.clone());
             inner.loaded_any = true;
+            let unrecorded = inner.visit.replace(Visit {
+                entry: cur.clone(),
+                index: pos,
+                duration,
+            });
+            if let Some(gone) = unrecorded {
+                // Every way of leaving a file records it; this one didn't.
+                log::warn!(
+                    "{} ({}) was left by a path that records no leave",
+                    gone.entry.show_name,
+                    gone.entry.episode_id
+                );
+            }
         }
         if let Err(e) = self
             .replica
@@ -898,6 +950,7 @@ impl Runner {
     /// Only a real EOF lands here; a load failure / skip / defer ends the file
     /// another way, so an unwatched episode is never advanced.
     pub fn on_natural_end(&self) {
+        self.leave(LeaveReason::NaturalEnd, None, None);
         let cur = {
             let mut inner = self.inner.lock().unwrap();
             match inner.playing.take() {
@@ -943,6 +996,86 @@ impl Runner {
             }
             Err(e) => log::debug!("resume position not saved: {e}"),
         }
+    }
+
+    /// The window is closing: save the place, then record leaving the episode.
+    pub fn close(&self) {
+        self.save_resume();
+        self.leave_now(LeaveReason::Close);
+    }
+
+    /// mpv ended the playing file with an error, at `position`, the last
+    /// position it reported. A file that never loaded was never playing, so
+    /// its failure leaves nothing.
+    pub fn on_playback_error(&self, position: Option<f64>) {
+        self.leave(LeaveReason::PlayerError, position, None);
+    }
+
+    /// Record leaving the loaded episode from a control, where the player
+    /// still holds it: its position and length are read now.
+    fn leave_now(&self, reason: LeaveReason) {
+        self.leave(reason, self.player.time_pos(), self.player.duration());
+    }
+
+    /// Record that playback left the loaded episode (contract "Leaves"), at
+    /// most once per load: nothing loaded, or a load already left, records
+    /// nothing. A natural end is left at its length. The leave goes through
+    /// the local list first, so an outage keeps it, and never holds playback:
+    /// if the list can't be written it goes straight to the database, and
+    /// only if that fails too is it lost, at error level in the log.
+    fn leave(&self, reason: LeaveReason, position: Option<f64>, duration: Option<f64>) {
+        let Some(visit) = self.inner.lock().unwrap().visit.take() else {
+            return;
+        };
+        let duration = duration.or(visit.duration);
+        let position = match reason {
+            LeaveReason::NaturalEnd => duration.or(position),
+            _ => position,
+        };
+        let entry = visit.entry;
+        let leave = PlaybackLeave {
+            id: uuid::Uuid::new_v4().to_string(),
+            episode_id: entry.episode_id,
+            show_id: entry.show_id,
+            relative_path: entry.relative_path,
+            playlist: entry.playlist,
+            position,
+            duration,
+            reason,
+            computer: self.leaves.computer().to_string(),
+            left_at: chrono::Utc::now().to_rfc3339(),
+        };
+        log::info!(
+            "left {} ({}) at {position:?} of {duration:?}: {}",
+            entry.show_name,
+            leave.episode_id,
+            reason.as_str()
+        );
+        if let Err(e) = self.leaves.pending().add(&leave) {
+            log::error!("leave could not wait locally: {e}");
+            if let Err(e) = self.replica.record_leave(&leave) {
+                log::error!("leave lost: {leave:?}: {e}");
+            }
+            return;
+        }
+        self.database_changed();
+        self.apply_pending_leaves();
+    }
+
+    /// Land every waiting leave in the database. Safe to repeat: a leave
+    /// already there is not added again.
+    fn apply_pending_leaves(&self) {
+        if self.leaves.count() == 0 {
+            return;
+        }
+        if let Err(e) = self
+            .leaves
+            .pending()
+            .flush(|leave| self.replica.record_leave(leave))
+        {
+            log::debug!("leaves wait for the database: {e}");
+        }
+        self.database_changed();
     }
 
     fn load_round_from_db(&self, playlist: &str) -> DbResult<(Vec<RoundEntry>, usize)> {
@@ -1330,6 +1463,7 @@ mod tests {
         prevs: AtomicUsize,
         clears: AtomicUsize,
         time: Mutex<Option<f64>>,
+        length: Mutex<Option<f64>>,
         seeked: Mutex<Option<f64>>,
         sub: Mutex<Option<String>>,
         audio: Mutex<Option<String>>,
@@ -1355,6 +1489,9 @@ mod tests {
         }
         fn time_pos(&self) -> Option<f64> {
             *self.time.lock().unwrap()
+        }
+        fn duration(&self) -> Option<f64> {
+            *self.length.lock().unwrap()
         }
         fn seek_absolute(&self, seconds: f64) {
             *self.seeked.lock().unwrap() = Some(seconds);
@@ -1427,10 +1564,22 @@ mod tests {
         Arc::new(Runner::new(
             r,
             pending(),
+            leave_log(),
             player,
             Arc::new(PlaylistChoice::in_memory(Some(playlist))),
             stop,
             cb,
+        ))
+    }
+
+    fn leave_log() -> Arc<LeaveLog> {
+        static DIR: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+        Arc::new(LeaveLog::new(
+            crate::pending::PendingList::open(
+                DIR.path().join(format!("{}.jsonl", uuid::Uuid::new_v4())),
+            ),
+            "TESTPC",
         ))
     }
 
@@ -2049,6 +2198,7 @@ mod tests {
         let run = Arc::new(Runner::new(
             r,
             pending(),
+            leave_log(),
             Arc::new(FakePlayer::default()),
             Arc::new(PlaylistChoice::in_memory(None)),
             StopFlag::new(),
@@ -2574,6 +2724,7 @@ mod tests {
         let run = Runner::new(
             r.clone(),
             Arc::new(PendingWatches::open(dir.path().to_path_buf())),
+            leave_log(),
             p.clone(),
             Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
             StopFlag::new(),
@@ -2799,5 +2950,270 @@ mod tests {
 
         assert_eq!(next_message(&rx), "round");
         worker.join().unwrap();
+    }
+
+    // ── leaves: where playback left each episode ─────────────────────
+    fn left(r: &Replica, episode_id: &str) -> Vec<(LeaveReason, Option<f64>)> {
+        r.leaves(episode_id)
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.reason, l.position))
+            .collect()
+    }
+
+    /// A runner over two shows' round, with the first entry loaded.
+    fn loaded(shows: &[Show]) -> (Arc<Replica>, Arc<FakePlayer>, Arc<Runner>, Vec<RoundEntry>) {
+        let r = replica(shows);
+        let p = Arc::new(FakePlayer::default());
+        *p.length.lock().unwrap() = Some(1320.0);
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        let round = run.compute_and_save_new_round("nelson").unwrap();
+        run.inner.lock().unwrap().round = Some(round.clone());
+        run.on_file_loaded(0);
+        (r, p, run, round)
+    }
+
+    fn two_shows() -> Vec<Show> {
+        vec![
+            show("s1", "nelson", &["a", "b"]),
+            show("s2", "nelson", &["c"]),
+        ]
+    }
+
+    #[test]
+    fn a_skip_leaves_its_episode_once_with_everything_about_it() {
+        let (r, p, run, round) = loaded(&two_shows());
+        *p.time.lock().unwrap() = Some(612.0);
+
+        assert!(run.skip().ok());
+        // A stray end of the skipped file, and later saves of the place,
+        // add nothing.
+        run.on_natural_end();
+        run.save_resume();
+
+        let leaves = r.leaves(&round[0].episode_id).unwrap();
+        assert_eq!(leaves.len(), 1);
+        let leave = &leaves[0];
+        assert_eq!(leave.reason, LeaveReason::Skip);
+        assert_eq!(leave.position, Some(612.0));
+        assert_eq!(leave.duration, Some(1320.0));
+        assert_eq!(leave.show_id, round[0].show_id);
+        assert_eq!(leave.relative_path, round[0].relative_path);
+        assert_eq!(leave.playlist, "nelson");
+        assert_eq!(leave.computer, "TESTPC");
+        assert!(!leave.left_at.is_empty());
+        assert_eq!(run.leaves.count(), 0);
+    }
+
+    #[test]
+    fn a_natural_end_leaves_at_the_episodes_length() {
+        let (r, _p, run, round) = loaded(&two_shows());
+        run.on_natural_end();
+        assert_eq!(
+            left(&r, &round[0].episode_id),
+            [(LeaveReason::NaturalEnd, Some(1320.0))]
+        );
+    }
+
+    #[test]
+    fn previous_leaves_the_entry_it_steps_back_from_but_not_the_first() {
+        let (r, p, run, round) = loaded(&two_shows());
+        assert!(run.previous().ok());
+        assert!(left(&r, &round[0].episode_id).is_empty());
+
+        run.on_file_loaded(1);
+        *p.time.lock().unwrap() = Some(50.0);
+        assert!(run.previous().ok());
+        assert_eq!(
+            left(&r, &round[1].episode_id),
+            [(LeaveReason::Previous, Some(50.0))]
+        );
+    }
+
+    #[test]
+    fn play_show_leaves_the_playing_episode_for_another_show_only() {
+        let (r, p, run, round) = loaded(&two_shows());
+        *p.time.lock().unwrap() = Some(75.0);
+        assert!(run.play_show(&round[0].show_id).ok());
+        assert!(left(&r, &round[0].episode_id).is_empty());
+
+        assert!(run.play_show(&round[1].show_id).ok());
+        assert_eq!(
+            left(&r, &round[0].episode_id),
+            [(LeaveReason::PlayShow, Some(75.0))]
+        );
+    }
+
+    #[test]
+    fn a_defer_leaves_its_episode() {
+        let (r, p, run, round) = loaded(&two_shows());
+        *p.time.lock().unwrap() = Some(30.0);
+        assert!(run.defer().ok());
+        assert_eq!(
+            left(&r, &round[0].episode_id),
+            [(LeaveReason::Defer, Some(30.0))]
+        );
+    }
+
+    #[test]
+    fn switching_playlists_leaves_the_episode_and_reselecting_does_not() {
+        let r = replica(&[
+            show("s1", "nelson", &["a"]),
+            show("s3", "interesting", &["c"]),
+        ]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        let (_, round, _) = run.next_round_from_db().unwrap();
+        run.inner.lock().unwrap().round = Some(round.clone());
+        run.on_file_loaded(0);
+        *p.time.lock().unwrap() = Some(400.0);
+
+        assert!(run.select_playlist("nelson").ok());
+        assert!(left(&r, "a").is_empty());
+        assert!(run.select_playlist("interesting").ok());
+        assert_eq!(left(&r, "a"), [(LeaveReason::PlaylistSwitch, Some(400.0))]);
+    }
+
+    #[test]
+    fn catching_up_leaves_the_episode_and_offline_it_does_not() {
+        let nas = Nas::new();
+        let r = nas.replica(&two_shows());
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        run.on_file_loaded(0);
+        let cur = run.current().unwrap();
+        *p.time.lock().unwrap() = Some(90.0);
+
+        nas.go_down(&r);
+        run.check_database();
+        assert!(run.reload_round().is_failure());
+        assert_eq!(run.leaves.count(), 0);
+
+        nas.come_back();
+        run.check_database();
+        assert!(run.reload_round().ok());
+        assert_eq!(
+            left(&r, &cur.episode_id),
+            [(LeaveReason::RoundReload, Some(90.0))]
+        );
+    }
+
+    #[test]
+    fn closing_the_window_saves_the_place_and_leaves_the_episode() {
+        let (r, p, run, round) = loaded(&two_shows());
+        *p.time.lock().unwrap() = Some(700.0);
+        run.close();
+        assert_eq!(r.resume_pos(&round[0].episode_id).unwrap(), Some(700.0));
+        assert_eq!(
+            left(&r, &round[0].episode_id),
+            [(LeaveReason::Close, Some(700.0))]
+        );
+    }
+
+    #[test]
+    fn a_player_error_leaves_a_playing_file_but_not_one_that_never_loaded() {
+        let (r, _p, run, round) = loaded(&two_shows());
+        run.on_playback_error(Some(88.0));
+        assert_eq!(
+            left(&r, &round[0].episode_id),
+            [(LeaveReason::PlayerError, Some(88.0))]
+        );
+        // The next entry fails to open: it was never playing.
+        run.on_playback_error(None);
+        assert!(left(&r, &round[1].episode_id).is_empty());
+    }
+
+    #[test]
+    fn a_leave_during_an_outage_lands_when_the_nas_returns_with_its_time() {
+        let nas = Nas::new();
+        let r = nas.replica(&two_shows());
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        run.on_file_loaded(0);
+        let cur = run.current().unwrap();
+
+        nas.go_down(&r);
+        run.check_database();
+        *p.time.lock().unwrap() = Some(420.0);
+        assert!(run.skip().ok());
+        assert_eq!(run.leaves.count(), 1);
+        let skipped = chrono::Utc::now().to_rfc3339();
+        std::thread::sleep(Duration::from_millis(5));
+
+        nas.come_back();
+        assert!(run.check_database().is_some());
+        assert_eq!(run.leaves.count(), 0);
+        let leaves = r.leaves(&cur.episode_id).unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].position, Some(420.0));
+        assert!(
+            leaves[0].left_at <= skipped,
+            "{} after {skipped}",
+            leaves[0].left_at
+        );
+    }
+
+    #[test]
+    fn leaves_left_by_a_closed_app_land_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("pending-leaves.jsonl");
+        let r = replica(&two_shows());
+        crate::pending::PendingList::open(list.clone())
+            .add(&PlaybackLeave {
+                id: "l1".into(),
+                episode_id: "a".into(),
+                show_id: "s1".into(),
+                relative_path: "a.mkv".into(),
+                playlist: "nelson".into(),
+                position: Some(1200.0),
+                duration: Some(1320.0),
+                reason: LeaveReason::Close,
+                computer: "TESTPC".into(),
+                left_at: "2026-12-01T00:00:00Z".into(),
+            })
+            .unwrap();
+
+        let run = Runner::new(
+            r.clone(),
+            pending(),
+            Arc::new(LeaveLog::new(
+                crate::pending::PendingList::open(list),
+                "TESTPC",
+            )),
+            Arc::new(FakePlayer::default()),
+            Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        run.next_round_from_db().unwrap();
+
+        assert_eq!(left(&r, "a"), [(LeaveReason::Close, Some(1200.0))]);
+        assert_eq!(run.leaves.count(), 0);
     }
 }

@@ -1,18 +1,22 @@
-//! Watched marks on their way to the NAS database.
+//! Writes on their way to the NAS database: watched marks, and the leaves of
+//! [`crate::leaves`].
 //!
-//! Every mark lands in this local file before anything else happens, then is
-//! applied to the database, so a mark survives an outage or a restart and there
-//! is one path whether the database is reachable or not. Applying a mark twice
-//! changes nothing (contract I3), which is what makes replaying this list safe
-//! after a crash and across computers. This list is not a copy of the database:
-//! it holds only writes that haven't landed, and it empties once they do.
+//! Every such write lands in a local file before anything else happens, then
+//! is applied to the database, so it survives an outage or a restart and there
+//! is one path whether the database is reachable or not. Applying one twice
+//! changes nothing (a mark by contract I3, a leave by its id), which is what
+//! makes replaying a list safe after a crash and across computers. A list is
+//! not a copy of the database: it holds only writes that haven't landed, and it
+//! empties once they do.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -30,38 +34,53 @@ pub struct PendingWatch {
     pub resume_pos: Option<f64>,
 }
 
-pub struct PendingWatches {
+/// A kind of write that waits in its own list.
+pub trait Pending: Serialize + DeserializeOwned {
+    /// The list's file name before the database hash, as in
+    /// `pending-watches-<hash>.jsonl`.
+    const FILE_PREFIX: &'static str;
+}
+
+impl Pending for PendingWatch {
+    const FILE_PREFIX: &'static str = "pending-watches";
+}
+
+pub type PendingWatches = PendingList<PendingWatch>;
+
+pub struct PendingList<T> {
     path: PathBuf,
     file: Mutex<()>,
     flushing: Mutex<()>,
     count: AtomicUsize,
+    kind: PhantomData<fn() -> T>,
 }
 
-impl PendingWatches {
-    pub fn open(path: PathBuf) -> PendingWatches {
-        let count = read_entries(&path).len();
-        PendingWatches {
+impl<T: Pending> PendingList<T> {
+    pub fn open(path: PathBuf) -> PendingList<T> {
+        let count = read_entries::<T>(&path).len();
+        PendingList {
             path,
             file: Mutex::new(()),
             flushing: Mutex::new(()),
             count: AtomicUsize::new(count),
+            kind: PhantomData,
         }
     }
 
     /// The list belonging to one database, so a preview pointed at another
-    /// database can't apply this one's marks there.
-    pub fn for_database(dir: &Path, database_path: &str) -> PendingWatches {
+    /// database can't apply this one's writes there.
+    pub fn for_database(dir: &Path, database_path: &str) -> PendingList<T> {
         let digest = Sha256::digest(database_path.as_bytes());
         let name: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
-        PendingWatches::open(dir.join(format!("pending-watches-{name}.jsonl")))
+        PendingList::open(dir.join(format!("{}-{name}.jsonl", T::FILE_PREFIX)))
     }
 
     pub fn count(&self) -> usize {
         self.count.load(Ordering::SeqCst)
     }
 
-    /// Durably append one mark; on `Ok` it survives a crash.
-    pub fn add(&self, watch: &PendingWatch) -> io::Result<()> {
+    /// Durably append one write; on `Ok` it survives a crash.
+    pub fn add(&self, entry: &T) -> io::Result<()> {
         let _file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
@@ -70,28 +89,25 @@ impl PendingWatches {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        let line = serde_json::to_string(watch).map_err(io::Error::other)?;
+        let line = serde_json::to_string(entry).map_err(io::Error::other)?;
         file.write_all(format!("{line}\n").as_bytes())?;
         file.sync_all()?;
         self.count.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Apply waiting marks oldest first, stopping at the first failure; what
-    /// wasn't applied stays for next time. Marks added meanwhile are kept. A
-    /// crash before the list is rewritten replays marks that already landed,
+    /// Apply waiting writes oldest first, stopping at the first failure; what
+    /// wasn't applied stays for next time. Writes added meanwhile are kept. A
+    /// crash before the list is rewritten replays writes that already landed,
     /// which changes nothing.
-    pub fn flush<E>(
-        &self,
-        mut apply: impl FnMut(&PendingWatch) -> Result<(), E>,
-    ) -> Result<usize, E> {
+    pub fn flush<E>(&self, mut apply: impl FnMut(&T) -> Result<(), E>) -> Result<usize, E> {
         let _one_at_a_time = self.flushing.lock().unwrap_or_else(PoisonError::into_inner);
         if self.count() == 0 {
             return Ok(0);
         }
         let waiting = {
             let _file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            read_entries(&self.path)
+            read_entries::<T>(&self.path)
         };
         let mut applied = 0;
         let mut failure = None;
@@ -106,7 +122,7 @@ impl PendingWatches {
         }
         {
             let _file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
-            let remaining = read_entries(&self.path).split_off(applied);
+            let remaining = read_entries::<T>(&self.path).split_off(applied);
             if let Err(e) = write_entries(&self.path, &remaining) {
                 log::error!("could not update {}: {e}", self.path.display());
             }
@@ -119,7 +135,7 @@ impl PendingWatches {
     }
 }
 
-fn read_entries(path: &Path) -> Vec<PendingWatch> {
+fn read_entries<T: Pending>(path: &Path) -> Vec<T> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
@@ -131,17 +147,17 @@ fn read_entries(path: &Path) -> Vec<PendingWatch> {
     text.lines()
         .filter_map(|line| match serde_json::from_str(line) {
             Ok(watch) => Some(watch),
-            // A crash mid-append can only tear the last line, and that mark's
-            // control never reported success.
+            // A crash mid-append can only tear the last line, and that
+            // write's control never reported success.
             Err(e) => {
-                log::warn!("dropping unreadable pending watch: {e}");
+                log::warn!("dropping unreadable line in {}: {e}", path.display());
                 None
             }
         })
         .collect()
 }
 
-fn write_entries(path: &Path, entries: &[PendingWatch]) -> io::Result<()> {
+fn write_entries<T: Pending>(path: &Path, entries: &[T]) -> io::Result<()> {
     if entries.is_empty() {
         return match fs::remove_file(path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),

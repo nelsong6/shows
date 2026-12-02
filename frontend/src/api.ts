@@ -101,6 +101,7 @@ export type Status = {
     reachable: boolean;
     error: string | null;
     pending_watches: number;
+    pending_leaves: number;
   };
   file_sync?: FileSyncStatus;
   alerts?: StatusAlert[];

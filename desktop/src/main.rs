@@ -22,6 +22,7 @@ mod webserver;
 use std::sync::{Arc, mpsc::sync_channel};
 use std::time::{Duration, Instant};
 
+use shows_core::leaves::LeaveLog;
 use shows_core::pending::PendingWatches;
 use shows_core::playlist::PlaylistChoice;
 use shows_core::replica::Replica;
@@ -99,6 +100,7 @@ fn database_publisher(
     server: Arc<ControlServer>,
     replica: Arc<Replica>,
     pending: Arc<PendingWatches>,
+    leaves: Arc<LeaveLog>,
     path: String,
 ) -> Arc<dyn Fn(Option<i64>) + Send + Sync> {
     let last = std::sync::Mutex::new((0, serde_json::Value::Null));
@@ -128,6 +130,7 @@ fn database_publisher(
                 "reachable": replica.is_reachable(),
                 "error": replica.failure(),
                 "pending_watches": pending.count(),
+                "pending_leaves": leaves.count(),
             }
         });
         if next != last.1 {
@@ -188,6 +191,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     log::info!("opening authoritative database at {shared_db_path}");
     let replica = Arc::new(Replica::connect(&shared_db_path));
     let pending = Arc::new(PendingWatches::for_database(&data_dir(), &shared_db_path));
+    let leaves = Arc::new(LeaveLog::for_database(
+        &data_dir(),
+        &shared_db_path,
+        std::env::var("COMPUTERNAME").unwrap_or_default(),
+    ));
 
     // Releases embed the overlay. Debug builds use the tracked Vite server.
     let server = ControlServer::new(replica.clone(), choice.clone());
@@ -195,6 +203,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         server.clone(),
         replica.clone(),
         pending.clone(),
+        leaves.clone(),
         shared_db_path.clone(),
     );
     publish_database(replica.revision().ok());
@@ -323,6 +332,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let runner = Arc::new(Runner::new(
         replica.clone(),
         pending.clone(),
+        leaves,
         player.clone() as Arc<dyn PlayerOps>,
         choice,
         stop.clone(),
@@ -352,6 +362,10 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     {
         let r = runner.clone();
         player.set_on_natural_end(Box::new(move || r.on_natural_end()));
+    }
+    {
+        let r = runner.clone();
+        player.set_on_file_error(Box::new(move |at| r.on_playback_error(at)));
     }
     {
         let r = runner.clone();
@@ -416,11 +430,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .expect("spawn resume-saver");
     }
 
-    // On window close: capture the resume point in the NAS database, then stop.
+    // On window close: capture the resume point and the leave in the NAS
+    // database, then stop.
     {
         let (r, st) = (runner.clone(), stop.clone());
         compositor.set_quit(Box::new(move || {
-            r.save_resume();
+            r.close();
             st.set();
         }));
     }
