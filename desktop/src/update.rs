@@ -110,8 +110,9 @@ enum Copy {
     Development,
 }
 
-/// What the running player's image is. `image` and `release` are canonical; every
-/// at-update release of the app sits beside `release`, in the app's folder.
+/// What the running player's image is. Every at-update release of the app sits
+/// beside `release`, in the app's folder. Paths compare in their plain form, so a
+/// canonical (`\\?\`) image matches a plain launcher folder.
 fn classify(image: &Path, release: &Path, launcher: &Path) -> Copy {
     if same_path(image, release) {
         return Copy::ThisRelease;
@@ -124,12 +125,22 @@ fn classify(image: &Path, release: &Path, launcher: &Path) -> Copy {
     }
 }
 
+/// A path without the verbatim prefix `std::fs::canonicalize` gives on Windows.
+fn plain(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
+    }
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    plain(a).eq_ignore_ascii_case(&plain(b))
 }
 
 fn under(path: &Path, root: &Path) -> bool {
-    let (path, root) = (path.to_string_lossy(), root.to_string_lossy());
+    let (path, root) = (plain(path), plain(root));
     let root = root.trim_end_matches('\\');
     path.len() > root.len() + 1
         && path.is_char_boundary(root.len())
@@ -362,6 +373,38 @@ mod tests {
         assert_eq!(
             classify_image(r"C:\Users\n\AppData\Local\shows\versions\v0.1.30\shows-desktop.exe"),
             Copy::Release
+        );
+    }
+
+    /// The running image as `running_player` gives it: canonical, so verbatim. The
+    /// launcher folder comes from `%LOCALAPPDATA%` and is plain.
+    #[test]
+    fn a_canonical_image_matches_the_plain_launcher_and_release_paths() {
+        assert_eq!(
+            classify_image(
+                r"\\?\C:\Users\n\AppData\Local\shows\versions\v0.1.19\shows-desktop.exe"
+            ),
+            Copy::Release
+        );
+        assert_eq!(
+            classify(
+                Path::new(r"\\?\C:\Program Files\at-home\shows\v0.1.39\shows-desktop.exe"),
+                Path::new(&format!(r"\\?\{RELEASE}")),
+                Path::new(r"C:\Users\n\AppData\Local\shows"),
+            ),
+            Copy::Release
+        );
+        assert_eq!(
+            classify(
+                Path::new(&format!(r"\\?\{RELEASE}")),
+                Path::new(RELEASE),
+                Path::new(r"C:\Users\n\AppData\Local\shows"),
+            ),
+            Copy::ThisRelease
+        );
+        assert_eq!(
+            classify_image(r"\\?\D:\agents\build\shows\cargo\debug\shows-desktop.exe"),
+            Copy::Development
         );
     }
 
