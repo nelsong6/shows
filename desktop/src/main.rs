@@ -74,6 +74,13 @@ fn data_dir() -> std::path::PathBuf {
     dir
 }
 
+/// `%LOCALAPPDATA%\shows\WebView2`: the overlay's browser data, machine-local and
+/// outside the release folder, which a Program Files install can't write.
+fn webview2_data_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("shows").join("WebView2")
+}
+
 /// `%APPDATA%\shows\shows.log`.
 fn log_path() -> std::path::PathBuf {
     data_dir().join("shows.log")
@@ -151,7 +158,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         logging::Log::file(log_path()).install();
     }
     log_panics();
+    // A release has no console, so an error that ends the program is logged too.
+    let result = run();
+    if let Err(e) = &result {
+        log::error!("shows-desktop exited: {e}");
+    }
+    result
+}
 
+fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // `shows-desktop mark-watched <episode id>...` marks episodes watched without
     // opening the player (SES-293: episodes watched on the phone). It runs before the
     // single-instance guard, since the player may be open on this computer. Output
