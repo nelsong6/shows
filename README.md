@@ -19,25 +19,7 @@ The historical Go/Cosmos service remains in the repository while the infrastruct
 
 ## Desktop distribution
 
-The NAS also hosts immutable desktop builds and two explicit update channels:
-
-- `stable` for normal use
-- `dev` for testing a local development build on another computer
-
-Publish from the repository root. `stable` takes the bundle CI attached to the latest Forgejo release; `dev` builds locally:
-
-```powershell
-.\scripts\publish-shows-channel.ps1 -Channel stable
-.\scripts\publish-shows-channel.ps1 -Channel dev
-```
-
-On each computer, install a small desktop shortcut once:
-
-```powershell
-S:\shows-app\install-shows-launcher.ps1 -Channel stable
-```
-
-The shortcut checks the selected channel, verifies the published hashes, installs the version under `%LOCALAPPDATA%\shows\versions`, and launches the local copy. Publishing updates the channel manifest only after every artifact is complete, so other computers never observe a partial release. See [desktop distribution](./docs/feature-contracts/desktop-distribution.md) and [new-computer setup](./docs/new-computer-setup.md).
+Each release CI builds from `main` reaches every home PC through at-update, the house's app installer: `at-app.json` declares the release's files, at-update installs them under `C:\Program Files\at-home\shows`, and the player's `update` command restarts an open player onto the new release, paused on its place. A PC that was off catches up at its next logon or resume. See [desktop distribution](./docs/feature-contracts/desktop-distribution.md) and [new-computer setup](./docs/new-computer-setup.md).
 
 ## Ordering
 

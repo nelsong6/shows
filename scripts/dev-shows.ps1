@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding(PositionalBinding = $false)]
 param(
-  [Parameter(Position=0)][ValidateSet('ui','desktop','test','stop','status','ship')][string]$Mode = 'ui',
+  [Parameter(Position=0)][ValidateSet('ui','desktop','test','stop','status')][string]$Mode = 'ui',
   [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$')][string]$Target = 'upstairspc',
   [string]$Name = 'shows-preview',
   [string]$RepoRoot
@@ -16,10 +16,6 @@ $workspace = $RepoRoot
 $frontend = Join-Path $workspace 'frontend'
 $cache = if ($env:SHOWS_DEV_TARGET_DIR) { $env:SHOWS_DEV_TARGET_DIR } else { 'D:\agents\build\shows\cargo' }
 
-if ($Mode -eq 'ship') {
-  & (Join-Path $PSScriptRoot 'publish-shows-channel.ps1') -Channel stable -RepoRoot $RepoRoot -WaitForRelease -InstallTargets @('local', $Target)
-  return
-}
 if ($Mode -eq 'stop') {
   $entries = & devctl.exe list $Name -Json | ConvertFrom-Json
   $entry = @($entries)[0]
@@ -87,11 +83,9 @@ if ($Mode -in @('desktop','test')) {
   $Target = 'local'
   if (Get-Process -Name shows-desktop -ErrorAction SilentlyContinue) { throw 'Close Shows on this PC before starting its native desktop preview; ui mode can control the existing instance' }
   $env:SHOWS_DEV_DESKTOP_EXE = Join-Path $cache 'debug\shows-desktop.exe'
-  $installedState = Join-Path $env:LOCALAPPDATA 'shows\launcher-state-stable.json'
-  if (-not (Test-Path -LiteralPath $installedState)) { throw 'Install the current Shows bundle once to provide the libmpv runtime for native development' }
-  $installed = Get-Content -Raw -LiteralPath $installedState | ConvertFrom-Json
-  if ($installed.current -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid installed Shows version' }
-  $runtime = Join-Path $env:LOCALAPPDATA ('shows\versions\' + $installed.current + '\libmpv-2.dll')
+  # The libmpv runtime of the release at-update installed on this PC.
+  $runtime = Join-Path $env:ProgramFiles 'at-home\shows\current\libmpv-2.dll'
+  if (-not (Test-Path -LiteralPath $runtime)) { throw "Native development uses the installed release's libmpv, and $runtime is missing" }
   Copy-Item -LiteralPath $runtime -Destination (Join-Path $cache 'debug\libmpv-2.dll') -Force
 }
 
