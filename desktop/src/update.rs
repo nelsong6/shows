@@ -389,23 +389,43 @@ fn start(mut player: std::process::Command, control: &str) -> Result<(), Error> 
         }
         if let Ok(status) = shows_control::Client::connect_to(control)
             .and_then(|c| c.execute(&shows_control::Command::Status {}))
-            && shows_control::playback_ready(&status)
+            && let Some(opened) = opened(&status)
         {
-            let paused = status["playback"]["paused"].as_bool() == Some(true);
-            if !paused {
-                return Err("the started player opened playing; it must open paused".into());
-            }
-            log::info!("update: the player is open again on this release, paused");
+            let opened = opened?;
+            log::info!("update: the player is open again on this release, {opened}");
             return Ok(());
         }
         if Instant::now() > deadline {
             return Err(format!(
-                "the started player didn't open its round within {}s",
+                "the started player didn't answer on {control} within {}s",
                 START_WAIT.as_secs()
             )
             .into());
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Whether a started player's status shows it open: `None` while it is still loading
+/// its round into playback, `Some(Ok(what it is doing))` once it is open, and
+/// `Some(Err(..))` when it opened into an error or opened playing. A player whose round
+/// isn't cached copies the round's files first, which can take minutes; it is open
+/// while it does.
+fn opened(status: &serde_json::Value) -> Option<Result<String, String>> {
+    let message = status["message"].as_str().unwrap_or_default();
+    match status["phase"].as_str()? {
+        "error" => Some(Err(format!(
+            "the started player opened with an error: {message}"
+        ))),
+        "playing" if shows_control::playback_ready(status) => {
+            Some(if status["playback"]["paused"].as_bool() == Some(true) {
+                Ok("paused".to_string())
+            } else {
+                Err("the started player opened playing; it must open paused".to_string())
+            })
+        }
+        "playing" => None,
+        phase => Some(Ok(format!("{phase}: {message}"))),
     }
 }
 
@@ -590,6 +610,33 @@ mod tests {
     /// A control address no player can answer on. This PC's real port may have a
     /// player open behind it: the Windows CI runner is upstairspc, the TV.
     const NO_PLAYER: &str = "127.0.0.1:0";
+
+    /// SHOWS-32: the treadmill's player was open and copying its round's files when
+    /// the update, waiting only for playback, called it a failure after 30 seconds.
+    #[test]
+    fn a_player_copying_its_round_is_open() {
+        use serde_json::json;
+        let fetching = json!({"phase": "fetching", "message": "copying 3 of 7 files"});
+        assert_eq!(
+            opened(&fetching),
+            Some(Ok("fetching: copying 3 of 7 files".into()))
+        );
+        let loading = json!({"phase": "playing", "round_pos": 0, "round": [], "playback": {}});
+        assert_eq!(opened(&loading), None);
+        let paused = json!({"phase": "playing", "round_pos": 0,
+            "round": [{"episode_id": "e1"}], "playback": {"time_pos": 1.0, "paused": true}});
+        assert_eq!(opened(&paused), Some(Ok("paused".into())));
+        let playing = json!({"phase": "playing", "round_pos": 0,
+            "round": [{"episode_id": "e1"}], "playback": {"time_pos": 1.0, "paused": false}});
+        assert!(matches!(opened(&playing), Some(Err(_))));
+        let failed = json!({"phase": "error", "message": "S:\\shows.db can't be opened"});
+        assert_eq!(
+            opened(&failed),
+            Some(Err(
+                "the started player opened with an error: S:\\shows.db can't be opened".into()
+            ))
+        );
+    }
 
     /// A player that dies as it opens: what it said is in the update's error, not
     /// just its exit code (SHOWS-32: v0.1.21 died with Access is denied, and the

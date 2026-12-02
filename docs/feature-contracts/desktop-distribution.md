@@ -56,11 +56,12 @@ at server in the signed-in desktop, on each PC whose release changed
 - **U3. Development copies are left.** A player running from anywhere but an
   installed release (`dev-shows.ps1 desktop`'s build) is not closed or restarted.
 - **U4. Bounded and logged.** A player that doesn't close within 15 seconds is left
-  running on its release and the update fails; a started player that doesn't open
-  its round, paused, within 30 seconds fails it, quoting what the player said as it
-  died (the player writes the error that ends it, in words, to its log and its error
-  output). Every outcome is a line in
-  `shows.log`.
+  running on its release and the update fails. A started player is open once its
+  control server answers, whatever it is doing (copying an uncached round's files
+  can take minutes); the update fails when it exits first, quoting what it said as
+  it died (the player writes the error that ends it, in words, to its log and its
+  error output), when it doesn't answer within 30 seconds, and when it opens into
+  an error or playing. Every outcome is a line in `shows.log`.
 - **U5. The NAS launcher is retired.** The update removes what the launcher put in
   `%LOCALAPPDATA%\shows` (its versions, channels, script and state) once nothing
   runs from it, leaving the player's own files there, and points a desktop
