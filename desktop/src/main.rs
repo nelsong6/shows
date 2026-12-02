@@ -148,7 +148,7 @@ fn database_publisher(
     })
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     // Logging: the estate's log line (logging.rs). Dev → stderr, so `cargo run`
     // shows it live; release → `%APPDATA%\shows\shows.log`, which log-ship
     // sends to the NAS. Release has no console, so stderr would be dropped.
@@ -158,12 +158,19 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         logging::Log::file(log_path()).install();
     }
     log_panics();
-    // A release has no console, so an error that ends the program is logged too.
-    let result = run();
-    if let Err(e) = &result {
-        log::error!("shows-desktop exited: {e}");
+    // An error that ends the program is logged, since a release has no console, and
+    // written as its sentence to the error output, which a caller such as the update
+    // (update.rs) reads. A caller that stopped reading makes that write fail, which
+    // changes nothing.
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("shows-desktop exited: {e}");
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{e}");
+            std::process::ExitCode::FAILURE
+        }
     }
-    result
 }
 
 fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
