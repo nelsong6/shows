@@ -56,9 +56,10 @@ at server in the signed-in desktop, on each PC whose release changed
   release whose player fails to open is reopened by the next one.
 - **U3. Development copies are left.** A player running from anywhere but an
   installed release (`dev-shows.ps1 desktop`'s build) is not closed or restarted.
-- **U4. Bounded and logged.** A player that doesn't close within 15 seconds is left
-  running on its release and the update fails. The update starts the new player
-  and ends: nothing reads its result, so nothing waits on the player. A player
+- **U4. Event-driven and logged.** No step runs on a timer. The update waits for
+  the closing player's process to exit (its handle is signaled when it does), however
+  long its close takes, then starts the new player and ends: nothing reads its
+  result, so nothing waits on the new player. A player
   that fails to open writes the error that ends it, in words, to `shows.log` (and
   its error output) itself. Every outcome is a line in `shows.log`.
 - **U5. The NAS launcher is retired.** The update removes what the launcher put in
