@@ -488,45 +488,61 @@ impl Compositor {
         // WebView2 environment + composition controller (visual hosting). Its data
         // goes in `%LOCALAPPDATA%\shows\WebView2`: WebView2's default is beside the
         // executable, which a release installed under Program Files can't write.
-        let user_data = windows::core::HSTRING::from(crate::webview2_data_dir().as_os_str());
-        let environment = {
-            let (tx, rx) = mpsc::channel();
-            CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-                Box::new(move |handler| unsafe {
-                    CreateCoreWebView2EnvironmentWithOptions(
-                        windows::core::PCWSTR::null(),
-                        &user_data,
-                        None::<&ICoreWebView2EnvironmentOptions>,
-                        &handler,
-                    )
-                    .map_err(webview2_com::Error::WindowsError)
-                }),
-                Box::new(move |hr, env| {
-                    hr?;
-                    tx.send(env.ok_or_else(|| Error::from(E_POINTER)))
-                        .expect("send env");
-                    Ok(())
-                }),
-            )?;
-            rx.recv().expect("recv env")?
+        let data_dir = crate::webview2_data_dir();
+        let user_data = windows::core::HSTRING::from(data_dir.as_os_str());
+        let overlay_failed = |e: &(dyn std::error::Error + 'static)| {
+            // Windows' own message and code, not the binding's wrapper around them.
+            let why = match e.downcast_ref::<webview2_com::Error>() {
+                Some(webview2_com::Error::WindowsError(w)) => {
+                    format!("{} ({:#010x})", w.message(), w.code().0 as u32)
+                }
+                _ => e.to_string(),
+            };
+            format!(
+                "the overlay's browser (WebView2) didn't start, with its data in {}: {why}",
+                data_dir.display()
+            )
         };
-        let env3: ICoreWebView2Environment3 = environment.cast()?;
-        let controller: ICoreWebView2CompositionController = {
-            let (tx, rx) = mpsc::channel();
-            CreateCoreWebView2CompositionControllerCompletedHandler::wait_for_async_operation(
-                Box::new(move |handler| unsafe {
-                    env3.CreateCoreWebView2CompositionController(hwnd, &handler)
+        // The browser process starts, and first uses its data folder, when the
+        // controller is made, so both steps report as the overlay's browser.
+        let (environment, controller): (_, ICoreWebView2CompositionController) =
+            (|| -> std::result::Result<_, Box<dyn std::error::Error>> {
+                let (tx, rx) = mpsc::channel();
+                CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+                    Box::new(move |handler| unsafe {
+                        CreateCoreWebView2EnvironmentWithOptions(
+                            windows::core::PCWSTR::null(),
+                            &user_data,
+                            None::<&ICoreWebView2EnvironmentOptions>,
+                            &handler,
+                        )
                         .map_err(webview2_com::Error::WindowsError)
-                }),
-                Box::new(move |hr, c| {
-                    hr?;
-                    tx.send(c.ok_or_else(|| Error::from(E_POINTER)))
-                        .expect("send controller");
-                    Ok(())
-                }),
-            )?;
-            rx.recv().expect("recv controller")?
-        };
+                    }),
+                    Box::new(move |hr, env| {
+                        hr?;
+                        tx.send(env.ok_or_else(|| Error::from(E_POINTER)))
+                            .expect("send env");
+                        Ok(())
+                    }),
+                )?;
+                let environment = rx.recv().expect("recv env")?;
+                let env3: ICoreWebView2Environment3 = environment.cast()?;
+                let (tx, rx) = mpsc::channel();
+                CreateCoreWebView2CompositionControllerCompletedHandler::wait_for_async_operation(
+                    Box::new(move |handler| unsafe {
+                        env3.CreateCoreWebView2CompositionController(hwnd, &handler)
+                            .map_err(webview2_com::Error::WindowsError)
+                    }),
+                    Box::new(move |hr, c| {
+                        hr?;
+                        tx.send(c.ok_or_else(|| Error::from(E_POINTER)))
+                            .expect("send controller");
+                        Ok(())
+                    }),
+                )?;
+                Ok((environment, rx.recv().expect("recv controller")?))
+            })()
+            .map_err(|e| overlay_failed(e.as_ref()))?;
         let base: ICoreWebView2Controller = controller.cast()?;
         let base2: ICoreWebView2Controller2 = controller.cast()?;
         let web_unknown: IUnknown = web.cast()?;

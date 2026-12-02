@@ -97,7 +97,9 @@ fn update(current: &Path) -> Result<(), Error> {
     }
 
     if restart {
-        start(current, &entry)?;
+        let mut player = std::process::Command::new(&entry);
+        player.current_dir(current);
+        start(player, &shows_control::control_addr()?)?;
         if let Err(e) = std::fs::remove_file(&reopen) {
             log::error!("update: {} wasn't removed: {e}", reopen.display());
         }
@@ -360,18 +362,32 @@ fn repoint(shortcut: &Path, entry: &Path) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// Starts the player from `current` and waits for it to open its round, paused.
-fn start(current: &Path, entry: &Path) -> Result<(), Error> {
-    let mut child = std::process::Command::new(entry)
-        .current_dir(current)
+/// Starts the player (from `current`) and waits for it to open its round, paused.
+fn start(mut player: std::process::Command, control: &str) -> Result<(), Error> {
+    let mut child = player
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("the player wasn't started again: {e}"))?;
+    // What the player says as it fails (main.rs writes its error there). Read on a
+    // thread: a process the player started may hold the pipe open past its exit.
+    let said = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+            let _ = tx.send(text);
+        });
+        rx
+    });
     let deadline = Instant::now() + START_WAIT;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("the started player exited ({status}) as it opened").into());
+            let text = said
+                .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+                .unwrap_or_default();
+            return Err(exited(status, &text).into());
         }
-        if let Ok(status) = shows_control::Client::connect()
+        if let Ok(status) = shows_control::Client::connect_to(control)
             .and_then(|c| c.execute(&shows_control::Command::Status {}))
             && shows_control::playback_ready(&status)
         {
@@ -390,6 +406,17 @@ fn start(current: &Path, entry: &Path) -> Result<(), Error> {
             .into());
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The update's message for a started player that exited as it opened: what the
+/// player said, else that it said nothing.
+fn exited(status: std::process::ExitStatus, said: &str) -> String {
+    let said = said.trim();
+    if said.is_empty() {
+        format!("the started player exited ({status}) as it opened, saying nothing")
+    } else {
+        format!("the started player didn't open: {said} ({status})")
     }
 }
 
@@ -558,6 +585,38 @@ mod tests {
         // Nothing left to retire: nothing to do.
         retire_launcher(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A control address no player can answer on. This PC's real port may have a
+    /// player open behind it: the Windows CI runner is upstairspc, the TV.
+    const NO_PLAYER: &str = "127.0.0.1:0";
+
+    /// A player that dies as it opens: what it said is in the update's error, not
+    /// just its exit code (SHOWS-32: v0.1.21 died with Access is denied, and the
+    /// update recorded only "exit code: 1").
+    #[test]
+    fn a_player_that_fails_to_open_is_quoted() {
+        let mut failing = std::process::Command::new("cmd.exe");
+        failing.args([
+            "/d",
+            "/c",
+            "echo the overlay's browser (WebView2) didn't start: Access is denied. 1>&2 & exit /b 1",
+        ]);
+        let error = start(failing, NO_PLAYER).unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "the started player didn't open: the overlay's browser (WebView2) didn't start: Access is denied."
+            ),
+            "{error}"
+        );
+        assert!(error.ends_with("(exit code: 1)"), "{error}");
+
+        let mut silent = std::process::Command::new("cmd.exe");
+        silent.args(["/d", "/c", "exit /b 1"]);
+        assert_eq!(
+            start(silent, NO_PLAYER).unwrap_err().to_string(),
+            "the started player exited (exit code: 1) as it opened, saying nothing"
+        );
     }
 
     #[test]
