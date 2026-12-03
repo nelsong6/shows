@@ -1486,6 +1486,7 @@ dependencies = [
  "serde_json",
  "shows-control",
  "shows-core",
+ "tempfile",
  "tiny_http",
  "webview2-com",
  "windows",

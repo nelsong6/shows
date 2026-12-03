@@ -55,7 +55,14 @@ with the installed bundle's `libmpv-2.dll` on PATH, run:
 cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-desktop gl::tests::preview_preserves_rendered_video_orientation -- --ignored
 ```
 
-It uses a hidden GPU surface and an isolated white-top/black-bottom image,
+The load hold (contract C1, C4) has its own libmpv tests, with no video, audio
+or window: generated tones and WAV files stand in for episodes.
+
+```powershell
+cargo test --locked -j 4 --target-dir D:gentsuild\shows\cargo -p shows-desktop player::tests -- --ignored
+```
+
+The orientation test uses a hidden GPU surface and an isolated white-top/black-bottom image,
 without opening a player window or accessing the library. It requires
 `WGL_NV_DX_interop2`, so CI's normal workspace tests leave it ignored; the
 portable conversion test checks all four corners and terminal resizing.

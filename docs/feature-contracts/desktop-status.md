@@ -67,12 +67,14 @@ computer commits an edit.
 
 ## File Sync
 
-`file_sync` describes the most recent round file-cache pass:
+`file_sync` describes the loaded round's files in the watching cache, and is
+sent again whenever one changes:
 
-- `copied`: files copied from NAS into the local watching cache.
-- `cached`: round files already present locally, including cached copies used while the source is unavailable.
-- `missing`: source unavailable and no local cached copy exists.
-- `failed`: copy or local directory creation failed.
+- `copied`: files this round copied from the NAS.
+- `cached`: round files whole in the cache, including copies used while the NAS is away.
+- `missing`: files the NAS answers for but doesn't have.
+- `failed`: files whose last copy failed; each is tried again.
+- `ready`: the episode IDs of the round's files whole in the cache.
 - `summary`: concise human-readable count summary.
 - `incomplete`: true when `missing > 0 || failed > 0`.
 - `problems`: capped example list for repair UI and alerts.
@@ -80,10 +82,24 @@ computer commits an edit.
 Each problem contains `episode_id`, `show_name`, `source_path`, `local_path`,
 and `reason`.
 
-The expected steady state after a healthy round load is `copied == 0`,
-`missing == 0`, `failed == 0`, and `cached == round.length`. A value such as
-`37 cached` is expected only when the active round has 37 entries and every
-entry is already present in the local cache.
+Only the episode playing and the four after it are copied (see "The watching
+cache" in [round-and-advance.md](round-and-advance.md)), so `cached` counts
+the window and whatever earlier copies are still in the cache, not the round.
+
+## File Copy
+
+`file_copy` is the copy in flight and the load waiting for one:
+
+- `copying`: `null`, or the copy in flight: `episode_id`, `show_name`,
+  `copied_bytes`, `total_bytes`, and `bytes_per_sec` (0 until it can be
+  measured). Sent about four times a second while it runs.
+- `waiting`: `null`, or the episode whose load is held until its file is
+  copied: `episode_id`, `show_name`, and `problem`, why its last copy failed
+  (it is tried again every 10 seconds) or `null`.
+
+The overlay shows `waiting` over the video with the copy's size, speed and time
+left, and each queued episode as copying (with its percentage) or still only on
+the NAS.
 
 ## Error And Alert Fields
 

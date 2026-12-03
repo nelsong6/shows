@@ -38,6 +38,7 @@ import {
   updateShow,
   rescanWatchedShow,
   type Status,
+  type FileCopyStatus,
   type Show,
   type HistoryEvent,
   type Playback,
@@ -914,7 +915,13 @@ function App() {
               )}
             </div>
           )}
-          <Queue round={round} pos={pos} onSelectShow={setSelected} />
+          <Queue
+            round={round}
+            pos={pos}
+            fileSync={status.file_sync}
+            fileCopy={status.file_copy}
+            onSelectShow={setSelected}
+          />
           {round.length === 0 && (
             <div className="section">
               <h3>status</h3>
@@ -992,6 +999,7 @@ function App() {
         {...surfaceDragProps}
       />
       <VolumeOsd volume={volOsd} />
+      <CopyWait fileCopy={status.file_copy} />
       {controlToast && <ControlToast message={controlToast.message} level={controlToast.level} />}
       <CommandPalette
         open={palette !== null}
@@ -1202,6 +1210,63 @@ function VolumeOsd({ volume }: { volume: number | null }) {
         <div className="vol-osd-fill" style={{ width: `${(volume / 130) * 100}%` }} />
       </div>
       <span className="vol-osd-num">{Math.round(volume)}</span>
+    </div>
+  );
+}
+
+function copyPercent(c: NonNullable<FileCopyStatus['copying']>): number {
+  return c.total_bytes > 0 ? Math.floor((c.copied_bytes / c.total_bytes) * 100) : 0;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  return `${Math.round(bytes / 1e6)} MB`;
+}
+
+function timeLeft(c: NonNullable<FileCopyStatus['copying']>): string | null {
+  if (c.bytes_per_sec <= 0) return null;
+  const seconds = (c.total_bytes - c.copied_bytes) / c.bytes_per_sec;
+  if (seconds < 60) return 'under a minute left';
+  return `about ${Math.round(seconds / 60)} min left`;
+}
+
+// Shown while the episode to play waits for its copy from the NAS: video
+// can't start until the file is here, so this says how long, or why not.
+function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
+  const waiting = fileCopy?.waiting;
+  if (!waiting) return null;
+  const copying = fileCopy?.copying ?? null;
+  const own = copying && copying.episode_id === waiting.episode_id ? copying : null;
+  let title: string;
+  let detail: string;
+  if (own) {
+    title = `Copying ${waiting.show_name}`;
+    detail = [
+      `${formatBytes(own.copied_bytes)} of ${formatBytes(own.total_bytes)}`,
+      own.bytes_per_sec > 0 ? `${formatBytes(own.bytes_per_sec)}/s` : null,
+      timeLeft(own),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  } else if (waiting.problem) {
+    title = `Can't copy ${waiting.show_name} from the NAS`;
+    detail = `${waiting.problem}. Trying again every 10 seconds; skip to play the next episode meanwhile.`;
+  } else if (copying) {
+    title = `Waiting to copy ${waiting.show_name}`;
+    detail = `${copying.show_name} is finishing its copy first (${copyPercent(copying)}%)`;
+  } else {
+    title = `Copying ${waiting.show_name}`;
+    detail = 'starting';
+  }
+  return (
+    <div className={`copy-wait${waiting.problem && !own ? ' danger' : ''}`} role="status" aria-live="polite">
+      <div className="copy-wait-title">{title}</div>
+      <div className="copy-wait-detail">{detail}</div>
+      {own && (
+        <div className="copy-wait-bar">
+          <div className="copy-wait-fill" style={{ width: `${copyPercent(own)}%` }} />
+        </div>
+      )}
     </div>
   );
 }
@@ -1642,9 +1707,28 @@ function BottomControlBar({
 
 // Flat "now playing / up next" queue. Entries are in play order; the current
 // one is marked, earlier ones are done, later ones are what's next.
-function Queue({ round, pos, onSelectShow }: { round: Status['round']; pos: number; onSelectShow: (showId: string) => void }) {
+function Queue({
+  round,
+  pos,
+  fileSync,
+  fileCopy,
+  onSelectShow,
+}: {
+  round: Status['round'];
+  pos: number;
+  fileSync: Status['file_sync'];
+  fileCopy: Status['file_copy'];
+  onSelectShow: (showId: string) => void;
+}) {
   const entries = round ?? [];
   if (entries.length === 0) return null;
+  const ready = fileSync?.ready ? new Set(fileSync.ready) : null;
+  const copying = fileCopy?.copying ?? null;
+  const cacheLabel = (episodeId: string): string => {
+    if (copying?.episode_id === episodeId) return `copying ${copyPercent(copying)}%`;
+    if (ready && !ready.has(episodeId)) return 'on NAS';
+    return '';
+  };
   return (
     <div className="section">
       <h3>queue</h3>
@@ -1658,6 +1742,7 @@ function Queue({ round, pos, onSelectShow }: { round: Status['round']; pos: numb
             <span className="q-mark">{i < pos ? '✓' : ''}</span>
             <span className="q-show">{r.show_name}</span>
             <span className="q-ep">{shortPath(r.absolute_path)}</span>
+            {i >= pos && <span className="q-cache">{cacheLabel(r.episode_id)}</span>}
           </li>
         ))}
       </ul>

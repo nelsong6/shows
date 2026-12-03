@@ -5,6 +5,7 @@
 //! the compiler rather than by discipline.
 #![forbid(unsafe_code)]
 
+pub mod copier;
 pub mod engine;
 pub mod leaves;
 pub mod ordering;

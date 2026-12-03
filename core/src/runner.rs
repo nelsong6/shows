@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::copier::{CacheReport, Copier, CopyItem};
 use crate::engine;
 use crate::leaves::{LeaveLog, LeaveReason, PlaybackLeave};
 use crate::pending::{PendingWatch, PendingWatches};
@@ -135,6 +136,9 @@ pub trait PlayerOps: Send + Sync {
     fn set_sub(&self, sid: &str);
     fn set_audio(&self, aid: &str);
     fn set_playlist_pos(&self, idx: usize);
+    /// Let the held load numbered `load` go ahead (see [`Runner::on_load`]).
+    /// One no longer held is ignored.
+    fn release_load(&self, load: u64);
     /// Block until the queued round's playlist is exhausted (mpv goes idle /
     /// playlist-pos -> -1), or stop/shutdown. Detecting the boundary this way —
     /// not by counting end-file events — keeps in-round navigation (skip/prev)
@@ -366,29 +370,11 @@ impl FileSyncReport {
     }
 }
 
-fn record_file_sync_problem(
-    report: &mut FileSyncReport,
-    entry: &RoundEntry,
-    local_path: &std::path::Path,
-    reason: impl Into<String>,
-) {
-    if report.problems.len() >= 5 {
-        return;
-    }
-    report.problems.push(FileSyncProblem {
-        episode_id: entry.episode_id.clone(),
-        show_name: entry.show_name.clone(),
-        source_path: entry.nas_absolute_path.clone(),
-        local_path: local_path.to_string_lossy().into_owned(),
-        reason: reason.into(),
-    });
-}
-
 pub type OnRound = Box<dyn Fn(&[RoundEntry], usize) + Send + Sync>;
 pub type OnAdvance = Box<dyn Fn(&AdvanceResult) + Send + Sync>;
 pub type OnDrained = Box<dyn Fn() + Send + Sync>;
 pub type OnError = Box<dyn Fn(&str) + Send + Sync>;
-pub type OnFileSync = Box<dyn Fn(&FileSyncReport) + Send + Sync>;
+pub type OnCache = Box<dyn Fn(&CacheReport) + Send + Sync>;
 pub type OnStatus = Box<dyn Fn(&str, &str) + Send + Sync>;
 pub type OnDatabase = Box<dyn Fn() + Send + Sync>;
 pub type OnPlaylist = Box<dyn Fn(&str) + Send + Sync>;
@@ -399,7 +385,9 @@ pub struct Callbacks {
     pub on_advance: Option<OnAdvance>,
     pub on_drained: Option<OnDrained>,
     pub on_error: Option<OnError>,
-    pub on_file_sync: Option<OnFileSync>,
+    /// The watching cache changed: a copy moved on, a file became ready or
+    /// failed, or a load started or stopped waiting for its copy.
+    pub on_cache: Option<OnCache>,
     pub on_status: Option<OnStatus>,
     /// Reachability or the pending-watch count may have changed.
     pub on_database: Option<OnDatabase>,
@@ -449,6 +437,8 @@ pub struct Runner {
     stop: Arc<StopFlag>,
     cb: Callbacks,
     inner: Mutex<Inner>,
+    /// Keeps the loaded round's next episodes copied into the watching cache.
+    copier: Arc<Copier>,
 }
 
 impl Runner {
@@ -459,8 +449,13 @@ impl Runner {
         player: Arc<dyn PlayerOps>,
         choice: Arc<PlaylistChoice>,
         stop: Arc<StopFlag>,
-        cb: Callbacks,
+        mut cb: Callbacks,
     ) -> Runner {
+        let releaser = player.clone();
+        let copier = Copier::new(Box::new(move |hook| releaser.release_load(hook)));
+        if let Some(on_cache) = cb.on_cache.take() {
+            copier.set_on_report(on_cache);
+        }
         Runner {
             replica,
             pending,
@@ -481,6 +476,7 @@ impl Runner {
                 resume_seen: None,
                 visit: None,
             }),
+            copier,
         }
     }
 
@@ -488,7 +484,9 @@ impl Runner {
         if let Some(cb) = &self.cb.on_status {
             cb("fetching", "loading round from NAS database");
         }
+        self.copier.spawn();
         self.run_loop();
+        self.copier.stop();
     }
 
     fn run_loop(&self) {
@@ -538,11 +536,7 @@ impl Runner {
                 pos,
                 round.get(pos).map(|e| e.episode_id.as_str()).unwrap_or("")
             );
-            let file_sync =
-                self.pull_and_prune_files(playlist.as_deref().unwrap_or_default(), &round);
-            if let Some(cb) = &self.cb.on_file_sync {
-                cb(&file_sync);
-            }
+            self.load_cache(playlist.as_deref().unwrap_or_default(), &round, pos);
             self.queue_round(&round);
             self.player.set_playlist_pos(pos);
             if let Some(cb) = &self.cb.on_round {
@@ -911,6 +905,14 @@ impl Runner {
     }
 
     // ── playback callbacks (mpv event thread; keep fast + local) ─────────
+    /// The player is about to open round entry `pos`, the file at `path`, and
+    /// holds the load, numbered `load`, until [`PlayerOps::release_load`]: at
+    /// once when the file is in the watching cache, otherwise once it is
+    /// copied.
+    pub fn on_load(&self, pos: usize, path: &str, load: u64) {
+        self.copier.hold(pos, path, load);
+    }
+
     /// The queued file at `pos` opened — mark it now-playing, note reachable
     /// media, restore its saved resume position and per-episode track choices.
     /// Without the database the file still plays, from the start with default
@@ -1030,6 +1032,7 @@ impl Runner {
     pub fn close(&self) {
         self.save_resume();
         self.leave_now(LeaveReason::Close);
+        self.copier.stop();
     }
 
     /// mpv ended the playing file with an error, at `position`, the last
@@ -1306,127 +1309,45 @@ impl Runner {
         }
     }
 
-    /// Copy `playlist`'s round into the playlist's cache folder and delete
-    /// whatever else is in that folder. Other playlists' folders stay as they
-    /// are; a folder whose playlist no longer exists goes.
-    fn pull_and_prune_files(&self, playlist: &str, round: &[RoundEntry]) -> FileSyncReport {
-        let mut report = FileSyncReport::default();
+    /// Make the watching cache ready for `playlist`'s `round`, starting at
+    /// `pos`: delete what else is in the playlist's folder (keeping a round
+    /// file's part-done copy) and a folder whose playlist no longer exists,
+    /// then hand the round to the copier. Nothing here waits for a copy: the
+    /// player holds each episode's load until its file is here.
+    fn load_cache(&self, playlist: &str, round: &[RoundEntry], pos: usize) {
         if cfg!(test) {
-            return report;
+            return;
         }
-
         let base_dir = watching_base();
         let playlist_dir = playlist_cache_dir(&base_dir, playlist);
-
-        log::info!(
-            "file sync start: playlist={} round_entries={} local_dir={:?}",
-            playlist,
-            round.len(),
-            playlist_dir
-        );
-        self.player.show_text("Checking round cache...", 10000);
-
-        let mut active_local_paths = std::collections::HashSet::new();
-
+        let mut keep = std::collections::HashSet::new();
         for entry in round {
-            // The file the player is given is the file copied.
-            let local_path = std::path::PathBuf::from(&entry.absolute_path);
-
-            active_local_paths.insert(comparable_path_key(&local_path));
-
-            if is_usable_cached_file(&local_path) {
-                report.cached += 1;
-                log::info!(
-                    "file sync cached: show={} episode={} local={:?}",
-                    entry.show_id,
-                    entry.episode_id,
-                    local_path
-                );
-                continue;
-            }
-
-            let nas_path = std::path::Path::new(&entry.nas_absolute_path);
-            if std::fs::metadata(nas_path).is_err() {
-                report.missing += 1;
-                record_file_sync_problem(&mut report, entry, &local_path, "source file missing");
-                log::error!(
-                    "file sync missing: show={} episode={} source={:?} local={:?}",
-                    entry.show_id,
-                    entry.episode_id,
-                    nas_path,
-                    local_path
-                );
-                continue;
-            }
-
-            log::info!(
-                "file sync copy: show={} episode={} source={:?} local={:?}",
-                entry.show_id,
-                entry.episode_id,
-                nas_path,
-                local_path
-            );
-            if let Some(parent) = local_path.parent()
-                && let Err(e) = std::fs::create_dir_all(parent)
-            {
-                report.failed += 1;
-                record_file_sync_problem(
-                    &mut report,
-                    entry,
-                    &local_path,
-                    format!("failed to create local folder: {e}"),
-                );
-                log::error!(
-                    "file sync mkdir failed: show={} episode={} parent={:?} error={}",
-                    entry.show_id,
-                    entry.episode_id,
-                    parent,
-                    e
-                );
-                continue;
-            }
-
-            self.player
-                .show_text(&format!("Copying {}...", entry.show_name), 5000);
-            if let Err(e) = std::fs::copy(nas_path, &local_path) {
-                report.failed += 1;
-                record_file_sync_problem(
-                    &mut report,
-                    entry,
-                    &local_path,
-                    format!("copy failed: {e}"),
-                );
-                log::error!(
-                    "file sync copy failed: show={} episode={} source={:?} local={:?} error={}",
-                    entry.show_id,
-                    entry.episode_id,
-                    nas_path,
-                    local_path,
-                    e
-                );
-            } else {
-                report.copied += 1;
-            }
+            let local = std::path::PathBuf::from(&entry.absolute_path);
+            keep.insert(comparable_path_key(&crate::copier::partial_path(&local)));
+            keep.insert(comparable_path_key(&local));
         }
-
         if playlist_dir.is_dir() {
-            prune_unused_files(&playlist_dir, &active_local_paths);
+            prune_unused_files(&playlist_dir, &keep);
         }
         match self.replica.playlists() {
             Ok(playlists) => prune_unknown_playlists(&base_dir, &playlists),
             Err(e) => log::warn!("playlists unreadable; old playlist folders kept: {e}"),
         }
-
-        if report.incomplete() {
-            let message = format!("Round file sync incomplete: {}", report.summary());
-            log::warn!("{message}");
-            self.player.show_text(&message, 8000);
-        } else {
-            let message = format!("Round files sync complete: {}", report.summary());
-            log::info!("{message}");
-            self.player.show_text(&message, 3000);
-        }
-        report
+        let items = round
+            .iter()
+            .map(|entry| CopyItem {
+                episode_id: entry.episode_id.clone(),
+                show_name: entry.show_name.clone(),
+                source: std::path::PathBuf::from(&entry.nas_absolute_path),
+                local: std::path::PathBuf::from(&entry.absolute_path),
+            })
+            .collect();
+        log::info!(
+            "cache: playlist={playlist} round_entries={} start={pos} dir={:?}",
+            round.len(),
+            playlist_dir
+        );
+        self.copier.set_round(items, pos);
     }
 
     fn queue_round(&self, round: &[RoundEntry]) {
@@ -1437,12 +1358,6 @@ impl Runner {
             );
         }
     }
-}
-
-fn is_usable_cached_file(path: &std::path::Path) -> bool {
-    std::fs::metadata(path)
-        .map(|metadata| metadata.is_file() && metadata.len() > 0)
-        .unwrap_or(false)
 }
 
 /// Delete everything directly in the watching cache that is not a current
@@ -1548,6 +1463,7 @@ mod tests {
         fn set_audio(&self, aid: &str) {
             *self.audio.lock().unwrap() = Some(aid.to_string());
         }
+        fn release_load(&self, _hook: u64) {}
         fn set_playlist_pos(&self, idx: usize) {
             *self.playlist_pos.lock().unwrap() = Some(idx);
         }
@@ -1968,21 +1884,6 @@ mod tests {
         let after = comparable_path_key(&file);
 
         assert_eq!(before, after);
-    }
-
-    #[test]
-    fn cache_hit_accepts_only_non_empty_local_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("missing.mkv");
-        let empty = tmp.path().join("empty.mkv");
-        let cached = tmp.path().join("cached.mkv");
-
-        std::fs::write(&empty, b"").unwrap();
-        std::fs::write(&cached, b"cached bytes").unwrap();
-
-        assert!(!is_usable_cached_file(&missing));
-        assert!(!is_usable_cached_file(&empty));
-        assert!(is_usable_cached_file(&cached));
     }
 
     #[test]

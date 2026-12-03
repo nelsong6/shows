@@ -31,6 +31,7 @@ pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_END_FILE: c_int = 7;
+pub const MPV_EVENT_HOOK: c_int = 25;
 pub const MPV_END_FILE_REASON_EOF: c_int = 0;
 pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
@@ -51,6 +52,12 @@ pub struct MpvEventEndFile {
     pub playlist_insert_num_entries: c_int,
 }
 
+#[repr(C)]
+pub struct MpvEventHook {
+    pub name: *const c_char,
+    pub id: u64,
+}
+
 // ── dynamically-loaded entry points ──────────────────────────────────────
 type FnCreate = unsafe extern "C" fn() -> *mut c_void;
 type FnInit = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -63,6 +70,8 @@ type FnObserve = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) ->
 type FnWaitEvent = unsafe extern "C" fn(*mut c_void, f64) -> *mut MpvEvent;
 type FnWakeup = unsafe extern "C" fn(*mut c_void);
 type FnFree = unsafe extern "C" fn(*mut c_void);
+type FnHookAdd = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int;
+type FnHookContinue = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
 type FnRenderCtxCreate =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int;
 type FnRenderCtxRender = unsafe extern "C" fn(*mut c_void, *mut MpvRenderParam) -> c_int;
@@ -83,6 +92,8 @@ pub struct Api {
     pub wait_event: FnWaitEvent,
     pub wakeup: FnWakeup,
     pub free: FnFree,
+    pub hook_add: FnHookAdd,
+    pub hook_continue: FnHookContinue,
     pub render_context_create: FnRenderCtxCreate,
     pub render_context_render: FnRenderCtxRender,
     /// Returns mpv's update flags; `MPV_RENDER_UPDATE_FRAME` (bit 0) means a new
@@ -116,6 +127,8 @@ impl Api {
                 wait_event: sym!("mpv_wait_event"),
                 wakeup: sym!("mpv_wakeup"),
                 free: sym!("mpv_free"),
+                hook_add: sym!("mpv_hook_add"),
+                hook_continue: sym!("mpv_hook_continue"),
                 render_context_create: sym!("mpv_render_context_create"),
                 render_context_render: sym!("mpv_render_context_render"),
                 render_context_update: sym!("mpv_render_context_update"),
@@ -243,6 +256,24 @@ impl Handle {
     /// this thread.
     pub fn wait_event(&self, timeout: f64) -> *mut MpvEvent {
         unsafe { (self.api.wait_event)(self.ctx, timeout) }
+    }
+
+    /// Register for `name`'s hook: mpv sends `MPV_EVENT_HOOK` and waits until
+    /// [`Handle::hook_continue`] is called with its id. `priority` orders this
+    /// handler among others, lower first.
+    pub fn hook_add(&self, reply: u64, name: &str, priority: i32) -> Result<(), String> {
+        let n = CString::new(name).map_err(|e| e.to_string())?;
+        let r = unsafe { (self.api.hook_add)(self.ctx, reply, n.as_ptr(), priority) };
+        if r < 0 {
+            Err(format!("mpv_hook_add({name}) failed: {r}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Let the hook `id` go on. mpv requires exactly one call per hook event.
+    pub fn hook_continue(&self, id: u64) {
+        unsafe { (self.api.hook_continue)(self.ctx, id) };
     }
 
     pub fn wakeup(&self) {
