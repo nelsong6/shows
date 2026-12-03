@@ -80,6 +80,25 @@ export type FileSyncStatus = {
   summary: string;
   incomplete: boolean;
   problems: FileSyncProblem[];
+  // The round's episodes already whole in the watching cache.
+  ready: string[];
+};
+
+// The copy in flight, and the episode whose load waits for its copy.
+export type FileCopyStatus = {
+  copying: {
+    episode_id: string;
+    show_name: string;
+    copied_bytes: number;
+    total_bytes: number;
+    bytes_per_sec: number;
+  } | null;
+  waiting: {
+    episode_id: string;
+    show_name: string;
+    // Why its last copy failed; it is tried again.
+    problem: string | null;
+  } | null;
 };
 
 export type Status = {
@@ -104,6 +123,7 @@ export type Status = {
     pending_leaves: number;
   };
   file_sync?: FileSyncStatus;
+  file_copy?: FileCopyStatus;
   alerts?: StatusAlert[];
   error_kind?: 'round_unplayable' | string;
   round_blocked?: boolean;

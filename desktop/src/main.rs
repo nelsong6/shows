@@ -29,8 +29,8 @@ use shows_core::playlist::PlaylistChoice;
 use shows_core::replica::Replica;
 use shows_core::runner::{Callbacks, PlayerOps, Runner, StopFlag};
 use webserver::{
-    StatusFileSync, StatusFileSyncProblem, StatusPatch, StatusPhase, StatusRemovedShow,
-    StatusRoundEntry,
+    StatusCopying, StatusFileSync, StatusFileSyncProblem, StatusPatch, StatusPhase,
+    StatusRemovedShow, StatusRoundEntry, StatusWaiting,
 };
 
 use compositor::Compositor;
@@ -323,7 +323,8 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 };
                 s_err.push_status(patch);
             })),
-            on_file_sync: Some(Box::new(move |report| {
+            on_cache: Some(Box::new(move |cache| {
+                let report = &cache.sync;
                 let problems: Vec<_> = report
                     .problems
                     .iter()
@@ -343,7 +344,22 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     summary: report.summary(),
                     incomplete: report.incomplete(),
                     problems,
+                    ready: cache.ready.clone(),
                 }));
+                s_file_sync.push_status(StatusPatch::file_copy(
+                    cache.copying.as_ref().map(|c| StatusCopying {
+                        episode_id: c.episode_id.clone(),
+                        show_name: c.show_name.clone(),
+                        copied_bytes: c.copied,
+                        total_bytes: c.total,
+                        bytes_per_sec: c.bytes_per_sec,
+                    }),
+                    cache.waiting.as_ref().map(|w| StatusWaiting {
+                        episode_id: w.episode_id.clone(),
+                        show_name: w.show_name.clone(),
+                        problem: w.problem.clone(),
+                    }),
+                ));
             })),
             on_status: Some(Box::new(move |phase, message| {
                 let phase = match phase {
@@ -392,6 +408,10 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     {
         let r = runner.clone();
         player.set_on_natural_end(Box::new(move || r.on_natural_end()));
+    }
+    {
+        let r = runner.clone();
+        player.set_on_load(Box::new(move |pos, path, hook| r.on_load(pos, &path, hook)));
     }
     {
         let r = runner.clone();

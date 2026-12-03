@@ -97,14 +97,25 @@ under [Database outages](#database-outages).
 - The local media-file cache remains disposable. It does not contain library or
   watch-state authority.
 - Each playlist's round is cached in its own folder of the watching cache, so
-  playlists' caches never affect one another. Loading a round copies its files
-  into its playlist's folder and deletes only that folder's other files, so a
-  playlist switched away from keeps its round on disk and switching back plays
-  at once. A folder whose playlist no longer exists is deleted.
+  playlists' caches never affect one another. Loading a round deletes the
+  other files in its playlist's folder (keeping a round file's part-done
+  copy), so a playlist switched away from keeps what it had copied. A folder
+  whose playlist no longer exists is deleted. See "The watching cache".
 
 - **Empty playlist (no active shows)**: `engine.next_round` returns `[]`; the runner treats the playlist as drained and waits until another playlist is chosen (L4).
 - **Database unreachable**: see [Database outages](#database-outages). Previously cached media is not treated as database state.
 - **Crash mid-round**: per-episode advances already committed on EOF remain watched; an unfinished episode remains unwatched.
+
+### The watching cache
+
+Playback reads every episode from the local watching cache (`D:\Downloads\Watching\<playlist>`), never from the NAS, and never waits for a whole round to copy.
+
+- **C1. A load waits for its own file only.** The player holds each episode's load (mpv's `on_load` hook) until its file is whole in the cache, then opens it. A file already there opens at once; a file the NAS doesn't have is let go at once and fails to open as before.
+- **C2. The copier works ahead in play order.** A background copier copies, in order: the episode a load is waiting on, then the window (the episode playing and the four after it), then only checks the rest of the round, so the overlay can show which are here. A copy in flight always finishes, through navigation and playlist switches.
+- **C3. A file under its own name is whole.** A copy goes to `<file>.partial` and is renamed into place when complete; a cut-short copy carries on from where it stopped. A cached file whose size differs from the NAS's is copied again; with the NAS away, any cached file plays.
+- **C4. Navigation never waits on a copy it has left.** Skip, previous, Play Show and a new round let a held load go as soon as mpv is asked for another entry; mpv then abandons that load without an error.
+- **C5. A failed copy is retried.** While the NAS is away a waiting load shows why and is tried again every 10 seconds; skipping past it works meanwhile.
+- **C6. Progress is visible.** `file_copy` and `file_sync` on the status feed ([desktop-status.md](desktop-status.md)) carry the copy's progress, the waiting load and each file's state.
 
 ### Database outages
 
@@ -114,7 +125,7 @@ The database is on a network share, and Windows gives up an open file's handle f
 - **O2. Every watched mark goes through the pending list.** `runner.record_watched` durably appends the mark, with a skip's spot (I7), to `pending-watches-<database hash>.jsonl` in `%APPDATA%\shows`, then it is applied to the database at once if possible. There is one path, reachable or not. A list that can't be written is the only way a mark fails, and then a skip reports the failure and playback stays put.
 - **O3. Marks land when the database returns.** The revision watcher notices within its two-second poll, applies the list oldest first with each mark's original time, and restores the `playing` entry (M3). A mark applied twice changes nothing (I3), so a crash mid-replay is safe, and two computers that watched the same episode offline end with one watch.
 - **O4. Drift between computers reconciles on return, and need not be perfect.** Each computer keeps playing its loaded round. If both play the same episode, I3 settles it. Anything else drift produces, such as another computer starting a new round meanwhile, is accepted.
-- **O5. A round boundary waits.** A loaded round plays on from the local cache, but the next round can only come from the database, and waiting marks land before it is picked. The runner holds in `fetching` with the message "waiting for the NAS database", and starts again when it returns. A failed read is never read as an empty playlist: `drained` means the database said so. The same hold covers starting the app with the NAS down.
+- **O5. A round boundary waits.** A loaded round plays on from what is in the local cache (an episode not yet copied waits for the NAS; see "The watching cache"), but the next round can only come from the database, and waiting marks land before it is picked. The runner holds in `fetching` with the message "waiting for the NAS database", and starts again when it returns. A failed read is never read as an empty playlist: `drained` means the database said so. The same hold covers starting the app with the NAS down.
 - **O6. Everything else fails explicitly.** Skip, previous and Play Show work offline; Play Show navigates the loaded round. Defer and the library routes answer 503 `database_unavailable` with a message. A file loaded offline plays from the start with default tracks, a changed track or volume applies but isn't saved, and resume positions aren't saved until the database returns.
 - **O7. The outage is visible.** `database.reachable`, `database.error`, `database.pending_watches` and `database.pending_leaves` are on the status feed, the overlay shows an alert, and the player shows a message on the video when the database goes and when it returns. See [desktop-status.md](desktop-status.md).
 - **O8. Leaves wait like marks.** A leave during an outage waits in `pending-leaves-<database hash>.jsonl` beside the marks' list and lands, with the time it happened, when the database returns (LV4).

@@ -4,6 +4,7 @@
 //! turns libmpv's C events into the runner's callbacks.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use shows_core::runner::{PlayerOps, PlayerShutdown, RoundEndTracker, StopFlag};
 
 use crate::mpv::{
     Handle, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE,
-    MPV_EVENT_FILE_LOADED, MPV_EVENT_SHUTDOWN, MpvEventEndFile,
+    MPV_EVENT_FILE_LOADED, MPV_EVENT_HOOK, MPV_EVENT_SHUTDOWN, MpvEventEndFile, MpvEventHook,
 };
 
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -29,6 +30,11 @@ struct MpvEventProperty {
 type Cb = Box<dyn Fn() + Send + Sync>;
 type PosCb = Box<dyn Fn(usize) + Send + Sync>;
 type TimeCb = Box<dyn Fn(Option<f64>) + Send + Sync>;
+type LoadCb = Box<dyn Fn(usize, String, u64) + Send + Sync>;
+
+/// After ytdl_hook's on_load (priority 10), so a redirected URL is what is
+/// held; there is none today.
+const ON_LOAD_PRIORITY: i32 = 50;
 
 const PLAYBACK_OBSERVED_PROPERTIES: &[&str] = &[
     "time-pos",
@@ -64,6 +70,21 @@ pub struct Player {
     on_file_loaded: Mutex<Option<PosCb>>,
     on_playback_change: Mutex<Option<Cb>>,
     on_pos: Mutex<Option<PosCb>>,
+    on_load: Mutex<Option<LoadCb>>,
+    /// The load mpv's on_load hook is holding, if any: exactly one
+    /// `hook_continue` is owed for it.
+    held_load: Mutex<Option<HeldLoad>>,
+    /// Numbers each held load: mpv's hook id names the handler, the same for
+    /// every load, so it can't tell a stale release from a current one.
+    loads: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HeldLoad {
+    /// This load's number, the one callers release.
+    load: u64,
+    /// mpv's id to continue it with.
+    hook: u64,
 }
 
 impl Player {
@@ -84,7 +105,15 @@ impl Player {
             on_file_loaded: Mutex::new(None),
             on_playback_change: Mutex::new(None),
             on_pos: Mutex::new(None),
+            on_load: Mutex::new(None),
+            held_load: Mutex::new(None),
+            loads: std::sync::atomic::AtomicU64::new(0),
         });
+        // Every file's load waits on on_load until its file is in the
+        // watching cache (see `set_on_load`).
+        if let Err(e) = player.handle.hook_add(0, "on_load", ON_LOAD_PRIORITY) {
+            log::error!("loads will not wait for their copies: {e}");
+        }
         // Report which queued entry is playing so the runner routes skip/defer to
         // it and the overlay shows now-playing.
         player.handle.observe_property_string(1, "playlist-pos");
@@ -117,6 +146,67 @@ impl Player {
     pub fn set_on_pos(&self, f: PosCb) {
         *self.on_pos.lock().unwrap() = Some(f);
     }
+    /// Called as mpv is about to open a file, with its playlist entry, its
+    /// path and the number of the held load; the load waits until
+    /// [`Player::release_load`] gets that number. Without a callback every
+    /// load goes ahead at once.
+    pub fn set_on_load(&self, f: LoadCb) {
+        *self.on_load.lock().unwrap() = Some(f);
+    }
+
+    /// Let the held load numbered `load` go ahead; one already let go, or
+    /// replaced by a newer load, is ignored.
+    pub fn release_load(&self, load: u64) {
+        let mut held = self.held_load.lock().unwrap();
+        if let Some(h) = *held
+            && h.load == load
+        {
+            *held = None;
+            self.handle.hook_continue(h.hook);
+        }
+    }
+
+    /// mpv waits on a held load even after it has been asked for another
+    /// entry, and only then abandons it: let the load go once mpv's
+    /// requested entry is no longer the one being opened.
+    fn release_if_moved(&self) {
+        let mut held = self.held_load.lock().unwrap();
+        let Some(h) = *held else {
+            return;
+        };
+        let requested = self.handle.get_property("playlist-pos");
+        let opening = self.handle.get_property("playlist-playing-pos");
+        if requested != opening {
+            log::info!("held load abandoned: mpv moved from entry {opening:?} to {requested:?}");
+            *held = None;
+            self.handle.hook_continue(h.hook);
+        }
+    }
+
+    fn on_load_hook(&self, hook: u64) {
+        let load = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+        let this = HeldLoad { load, hook };
+        *self.held_load.lock().unwrap() = Some(this);
+        // A move between mpv starting the hook and this event leaves nothing
+        // to wait for.
+        self.release_if_moved();
+        if *self.held_load.lock().unwrap() != Some(this) {
+            return;
+        }
+        let pos = self
+            .handle
+            .get_property("playlist-playing-pos")
+            .and_then(|p| p.parse::<usize>().ok());
+        let path = self.handle.get_property("path");
+        let cb = self.on_load.lock().unwrap();
+        match (pos, path, cb.as_ref()) {
+            (Some(pos), Some(path), Some(cb)) => cb(pos, path, load),
+            _ => {
+                drop(cb);
+                self.release_load(load);
+            }
+        }
+    }
 
     fn notify_playback_change(&self) {
         if let Some(cb) = self.on_playback_change.lock().unwrap().as_ref() {
@@ -139,6 +229,16 @@ impl Player {
                     }
                     self.cv.notify_all();
                     return; // mpv core is going away; stop pumping
+                }
+                MPV_EVENT_HOOK => {
+                    let hook = unsafe {
+                        let d = (*ev).data as *const MpvEventHook;
+                        if d.is_null() { None } else { Some((*d).id) }
+                    };
+                    match hook {
+                        Some(hook) => self.on_load_hook(hook),
+                        None => log::error!("mpv sent a hook event without its id"),
+                    }
                 }
                 MPV_EVENT_END_FILE => {
                     // Only a natural end (played to completion) marks the episode
@@ -375,6 +475,7 @@ impl PlayerOps for Player {
     fn play(&self, path: &str, mode: &str) {
         // mode: "replace" for the first entry, "append-play" for the rest.
         self.handle.command(&["loadfile", path, mode]);
+        self.release_if_moved();
     }
     fn playlist_clear(&self) {
         {
@@ -392,11 +493,13 @@ impl PlayerOps for Player {
         // Force-advance to the next queued entry. At the last entry this
         // exhausts the playlist (playlist-pos -> -1), which ends the round.
         self.handle.command(&["playlist-next", "force"]);
+        self.release_if_moved();
     }
     fn previous(&self) {
         // Step back to the previous queued entry. "weak" so going back at the
         // first entry is a no-op rather than terminating playback.
         self.handle.command(&["playlist-prev", "weak"]);
+        self.release_if_moved();
     }
     fn time_pos(&self) -> Option<f64> {
         self.prop_f64("time-pos")
@@ -416,6 +519,10 @@ impl PlayerOps for Player {
     }
     fn set_playlist_pos(&self, idx: usize) {
         self.handle.set_property("playlist-pos", &idx.to_string());
+        self.release_if_moved();
+    }
+    fn release_load(&self, load: u64) {
+        Player::release_load(self, load);
     }
     fn wait_for_round_end(&self, stop: &StopFlag) -> Result<(), PlayerShutdown> {
         let mut s = self.shared.lock().unwrap();
@@ -435,5 +542,159 @@ impl PlayerOps for Player {
             s = guard;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A real libmpv with no video, audio or window, playing generated tones.
+    fn headless() -> Arc<Player> {
+        let handle = Arc::new(Handle::create(crate::mpv::Api::load().unwrap()).unwrap());
+        handle.set_property_checked("vo", "null").unwrap();
+        handle.set_property_checked("ao", "null").unwrap();
+        handle.set_property_checked("pause", "no").unwrap();
+        Player::new(handle)
+    }
+
+    fn tone(hz: u32) -> String {
+        format!("av://lavfi:sine=frequency={hz}:duration=60")
+    }
+
+    #[test]
+    #[ignore = "Requires libmpv-2.dll"]
+    fn a_held_load_opens_only_when_released_and_navigation_lets_it_go() {
+        let player = headless();
+        let (loads_tx, loads) = mpsc::channel();
+        let loads_tx = Mutex::new(loads_tx);
+        player.set_on_load(Box::new(move |pos, path, hook| {
+            loads_tx.lock().unwrap().send((pos, path, hook)).unwrap();
+        }));
+        let (opened_tx, opened) = mpsc::channel();
+        let opened_tx = Mutex::new(opened_tx);
+        player.set_on_file_loaded(Box::new(move |pos| {
+            opened_tx.lock().unwrap().send(pos).unwrap();
+        }));
+        let wait = Duration::from_secs(10);
+
+        player.play(&tone(440), "replace");
+        player.play(&tone(660), "append-play");
+        let (pos, path, first) = loads.recv_timeout(wait).expect("the first load is held");
+        assert_eq!((pos, path.as_str()), (0, tone(440).as_str()));
+        assert!(
+            opened.recv_timeout(Duration::from_secs(1)).is_err(),
+            "a held load must not open"
+        );
+
+        // Moving on lets the held load go without opening it.
+        PlayerOps::skip(&*player);
+        let (pos, path, second) = loads.recv_timeout(wait).expect("the next load is held");
+        assert_eq!((pos, path.as_str()), (1, tone(660).as_str()));
+        assert_ne!(first, second, "each load has its own number");
+        assert!(opened.recv_timeout(Duration::from_secs(1)).is_err());
+
+        // A stale release changes nothing; the held one's opens the file.
+        player.release_load(first);
+        assert!(opened.recv_timeout(Duration::from_secs(1)).is_err());
+        player.release_load(second);
+        assert_eq!(opened.recv_timeout(wait), Ok(1));
+    }
+
+    #[test]
+    #[ignore = "Requires libmpv-2.dll"]
+    fn a_step_back_at_the_first_entry_keeps_its_load_held() {
+        let player = headless();
+        let (loads_tx, loads) = mpsc::channel();
+        let loads_tx = Mutex::new(loads_tx);
+        player.set_on_load(Box::new(move |pos, _path, hook| {
+            loads_tx.lock().unwrap().send((pos, hook)).unwrap();
+        }));
+        let (opened_tx, opened) = mpsc::channel();
+        let opened_tx = Mutex::new(opened_tx);
+        player.set_on_file_loaded(Box::new(move |pos| {
+            opened_tx.lock().unwrap().send(pos).unwrap();
+        }));
+
+        player.play(&tone(440), "replace");
+        let (_, hook) = loads.recv_timeout(Duration::from_secs(10)).unwrap();
+        // mpv's weak step back does nothing at the first entry, so the load
+        // stays held rather than opening a file that isn't copied.
+        PlayerOps::previous(&*player);
+        assert!(opened.recv_timeout(Duration::from_secs(1)).is_err());
+        player.release_load(hook);
+        assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(0));
+    }
+
+    /// A second of silence as a WAV file.
+    fn wav(path: &std::path::Path) {
+        let rate: u32 = 8000;
+        let data = vec![0u8; rate as usize];
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes()); // bytes per second
+        b.extend_from_slice(&1u16.to_le_bytes()); // block align
+        b.extend_from_slice(&8u16.to_le_bytes()); // bits per sample
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&data);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires libmpv-2.dll"]
+    fn the_copier_copies_each_held_file_before_mpv_opens_it() {
+        use shows_core::copier::{Copier, CopyItem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let nas = dir.path().join("nas");
+        std::fs::create_dir_all(&nas).unwrap();
+        let round: Vec<CopyItem> = (0..2)
+            .map(|i| {
+                let source = nas.join(format!("e{i}.wav"));
+                wav(&source);
+                CopyItem {
+                    episode_id: format!("e{i}"),
+                    show_name: "Show".into(),
+                    source,
+                    local: dir.path().join("cache").join(format!("e{i}.wav")),
+                }
+            })
+            .collect();
+        let locals: Vec<String> = round
+            .iter()
+            .map(|i| i.local.to_string_lossy().into_owned())
+            .collect();
+
+        let player = headless();
+        let releaser = player.clone();
+        let copier = Copier::new(Box::new(move |load| releaser.release_load(load)));
+        let holder = copier.clone();
+        player.set_on_load(Box::new(move |pos, path, load| {
+            holder.hold(pos, &path, load)
+        }));
+        let (opened_tx, opened) = mpsc::channel();
+        let opened_tx = Mutex::new(opened_tx);
+        player.set_on_file_loaded(Box::new(move |pos| {
+            opened_tx.lock().unwrap().send(pos).unwrap();
+        }));
+        copier.set_round(round, 0);
+        copier.spawn();
+
+        player.play(&locals[0], "replace");
+        player.play(&locals[1], "append-play");
+        // Each file opens only once copied, the second after the first plays out.
+        assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(0));
+        assert!(std::path::Path::new(&locals[0]).exists());
+        assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(1));
+        assert!(std::path::Path::new(&locals[1]).exists());
+        copier.stop();
     }
 }

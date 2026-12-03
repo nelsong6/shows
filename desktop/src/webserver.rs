@@ -114,6 +114,26 @@ pub struct StatusFileSync {
     pub summary: String,
     pub incomplete: bool,
     pub problems: Vec<StatusFileSyncProblem>,
+    /// The round's episodes whole in the watching cache.
+    pub ready: Vec<String>,
+}
+
+/// The copy in flight.
+#[derive(Debug, Clone)]
+pub struct StatusCopying {
+    pub episode_id: String,
+    pub show_name: String,
+    pub copied_bytes: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: f64,
+}
+
+/// The episode whose load waits for its copy.
+#[derive(Debug, Clone)]
+pub struct StatusWaiting {
+    pub episode_id: String,
+    pub show_name: String,
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +232,32 @@ impl StatusPatch {
         patch
     }
 
+    /// The copy in flight and the load waiting for one; each null when none.
+    pub fn file_copy(
+        copying: Option<StatusCopying>,
+        waiting: Option<StatusWaiting>,
+    ) -> StatusPatch {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "file_copy".into(),
+            json!({
+                "copying": copying.map(|c| json!({
+                    "episode_id": c.episode_id,
+                    "show_name": c.show_name,
+                    "copied_bytes": c.copied_bytes,
+                    "total_bytes": c.total_bytes,
+                    "bytes_per_sec": c.bytes_per_sec,
+                })),
+                "waiting": waiting.map(|w| json!({
+                    "episode_id": w.episode_id,
+                    "show_name": w.show_name,
+                    "problem": w.problem,
+                })),
+            }),
+        );
+        StatusPatch { fields }
+    }
+
     pub fn file_sync(report: StatusFileSync) -> StatusPatch {
         let mut fields = serde_json::Map::new();
         fields.insert(
@@ -223,6 +269,7 @@ impl StatusPatch {
                 "failed": report.failed,
                 "summary": report.summary,
                 "incomplete": report.incomplete,
+                "ready": report.ready,
                 "problems": report.problems
                     .into_iter()
                     .map(|p| {
@@ -294,6 +341,10 @@ impl ControlServer {
         status.insert("window_maximized".into(), json!(false));
         status.insert("window_fullscreen".into(), json!(false));
         status.insert("window_on_top".into(), json!(false));
+        status.insert(
+            "file_copy".into(),
+            json!({ "copying": null, "waiting": null }),
+        );
         Arc::new(ControlServer {
             choice,
             replica,
@@ -1699,7 +1750,7 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
         }
         alerts.push(json!({
             "level": "warning",
-            "title": "Round file sync incomplete",
+            "title": "Some episodes can't be copied",
             "message": summary,
             "detail": detail,
         }));
@@ -2152,6 +2203,36 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         assert!(value.get("startup_sync").is_none());
         assert!(value.get("sync").is_none());
         assert!(value["alerts"].is_array());
+        assert!(value["file_copy"]["copying"].is_null());
+        assert!(value["file_copy"]["waiting"].is_null());
+    }
+
+    #[test]
+    fn file_copy_patch_names_the_copy_and_the_waiting_load() {
+        let patch = StatusPatch::file_copy(
+            Some(StatusCopying {
+                episode_id: "e2".into(),
+                show_name: "Walking Dead".into(),
+                copied_bytes: 1_000,
+                total_bytes: 4_000,
+                bytes_per_sec: 500.0,
+            }),
+            Some(StatusWaiting {
+                episode_id: "e2".into(),
+                show_name: "Walking Dead".into(),
+                problem: None,
+            }),
+        );
+        let value = Value::Object(patch.fields);
+
+        assert_eq!(value["file_copy"]["copying"]["copied_bytes"], 1_000);
+        assert_eq!(value["file_copy"]["copying"]["total_bytes"], 4_000);
+        assert_eq!(value["file_copy"]["waiting"]["episode_id"], "e2");
+        assert!(value["file_copy"]["waiting"]["problem"].is_null());
+
+        let idle = Value::Object(StatusPatch::file_copy(None, None).fields);
+        assert!(idle["file_copy"]["copying"].is_null());
+        assert!(idle["file_copy"]["waiting"].is_null());
     }
 
     #[test]
@@ -2248,7 +2329,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
                     "show_name": "Example",
                     "source_path": "S:\\missing.mkv",
                     "local_path": "D:\\Downloads\\Watching\\Example\\missing.mkv",
-                    "reason": "source file missing"
+                    "reason": "It isn't on the NAS"
                 }]
             }),
         );
@@ -2275,7 +2356,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
                     "show_name": "Example",
                     "source_path": "S:\\missing.mkv",
                     "local_path": "D:\\Downloads\\Watching\\Example\\missing.mkv",
-                    "reason": "source file missing"
+                    "reason": "It isn't on the NAS"
                 }]
             }),
         );
