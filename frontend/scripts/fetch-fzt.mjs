@@ -1,6 +1,6 @@
 // Downloads the latest fzt-browser release into public/fzt, where Vite serves it in
-// development and copies it into the embedded bundle. The release's wasm_exec.js
-// comes from the Go toolchain that built its fzt.wasm, so the two always match.
+// development and copies it into the embedded bundle. fzt.wasm is the Rust fzt, which
+// needs no runtime script: fzt-terminal.js loads it.
 import {execFileSync} from 'node:child_process';
 import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {dirname, join} from 'node:path';
@@ -11,7 +11,6 @@ const ASSETS = [
   'fzt-terminal.js',
   'fzt-terminal.css',
   'fzt-web.js',
-  'wasm_exec.js',
   'PerfectDOSVGA437.ttf',
   'SymbolsNerdFontMono-Regular.ttf',
 ];
