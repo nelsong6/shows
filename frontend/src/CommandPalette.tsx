@@ -39,8 +39,6 @@ function loadStyles(): Promise<void> {
 
 async function loadFzt(container: HTMLElement, onAction: (action: string, url?: string) => void): Promise<FztTerminal> {
   await loadStyles();
-  // wasm_exec.js defines the Go runtime fzt.wasm runs on; fzt-web.js expects it loaded.
-  await import(/* @vite-ignore */ fztUrl('wasm_exec.js'));
   const web = (await import(/* @vite-ignore */ fztUrl('fzt-web.js'))) as FztWebModule;
   const terminal = web.createFztWeb(container, {wasmUrl: fztUrl('fzt.wasm'), onAction});
   await terminal.initWasm();
