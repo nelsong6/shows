@@ -16,7 +16,7 @@ The Rust desktop is the engine. Round selection, advance, defer, resume, library
 - There is no local database replica, dirty-row preference, or manual sync. The local write paths are the pending lists of watched marks and leaves described under "Shared database and concurrency".
 - SQLite commit order is authoritative when multiple computers write.
 - Database triggers increment a shared revision; running apps watch it so externally committed edits refresh their status consumers.
-- The current round's media files are copied from the NAS to `D:\Downloads\Watching` before playback. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
+- The current round's media files are copied from the NAS to the playlist's own folder in `D:\Downloads\Watching` before playback, and each playlist's round stays cached while another plays. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
 
 There is no Cosmos or web-API source of truth in the current implementation.
 

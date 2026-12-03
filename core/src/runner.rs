@@ -155,10 +155,37 @@ pub struct RoundEntry {
     pub position: i64,
 }
 
-pub fn get_local_path(show_name: &str, relative_path: &str) -> std::path::PathBuf {
-    let base = std::env::var("SHOWS_LOCAL_WATCHING_DIR")
-        .unwrap_or_else(|_| r"d:\downloads\Watching".to_string());
-    let mut path = std::path::PathBuf::from(base);
+/// The local watching cache: every playlist's folder sits directly in it.
+fn watching_base() -> std::path::PathBuf {
+    std::path::PathBuf::from(
+        std::env::var("SHOWS_LOCAL_WATCHING_DIR")
+            .unwrap_or_else(|_| r"d:\downloads\Watching".to_string()),
+    )
+}
+
+/// `playlist`'s folder in the watching cache. Each playlist's round is cached in
+/// its own folder, so loading one playlist's round never touches another's
+/// files, and switching back to a playlist finds its round still on disk.
+fn playlist_cache_dir(base: &std::path::Path, playlist: &str) -> std::path::PathBuf {
+    let mut name: String = playlist
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    while name.ends_with(['.', ' ']) {
+        name.pop();
+    }
+    if name.is_empty() {
+        name.push('_');
+    }
+    base.join(name)
+}
+
+pub fn get_local_path(playlist: &str, show_name: &str, relative_path: &str) -> std::path::PathBuf {
+    let mut path = playlist_cache_dir(&watching_base(), playlist);
     path.push(show_name);
     for part in relative_path.split(['\\', '/']) {
         if !part.is_empty() {
@@ -511,7 +538,8 @@ impl Runner {
                 pos,
                 round.get(pos).map(|e| e.episode_id.as_str()).unwrap_or("")
             );
-            let file_sync = self.pull_and_prune_files(&round);
+            let file_sync =
+                self.pull_and_prune_files(playlist.as_deref().unwrap_or_default(), &round);
             if let Some(cb) = &self.cb.on_file_sync {
                 cb(&file_sync);
             }
@@ -1100,7 +1128,7 @@ impl Runner {
                 continue;
             };
             let nas_absolute_path = crate::ordering::join_path(&show.root_path, &ep.relative_path);
-            let absolute_path = get_local_path(&show.name, &ep.relative_path)
+            let absolute_path = get_local_path(&show.playlist, &show.name, &ep.relative_path)
                 .to_string_lossy()
                 .into_owned();
 
@@ -1191,16 +1219,17 @@ impl Runner {
                     .copied()
                     .expect("show name must exist")
                     .to_string();
-                let absolute_path = get_local_path(&show_name, &relative_path)
+                let playlist = pl_by
+                    .get(o.show_id.as_str())
+                    .copied()
+                    .expect("playlist must exist")
+                    .to_string();
+                let absolute_path = get_local_path(&playlist, &show_name, &relative_path)
                     .to_string_lossy()
                     .into_owned();
                 RoundEntry {
                     show_name,
-                    playlist: pl_by
-                        .get(o.show_id.as_str())
-                        .copied()
-                        .expect("playlist must exist")
-                        .to_string(),
+                    playlist,
                     show_id: o.show_id.clone(),
                     episode_id: o.episode_id.clone(),
                     absolute_path,
@@ -1277,44 +1306,31 @@ impl Runner {
         }
     }
 
-    fn pull_and_prune_files(&self, round: &[RoundEntry]) -> FileSyncReport {
+    /// Copy `playlist`'s round into the playlist's cache folder and delete
+    /// whatever else is in that folder. Other playlists' folders stay as they
+    /// are; a folder whose playlist no longer exists goes.
+    fn pull_and_prune_files(&self, playlist: &str, round: &[RoundEntry]) -> FileSyncReport {
         let mut report = FileSyncReport::default();
         if cfg!(test) {
             return report;
         }
 
-        let base_dir = std::env::var("SHOWS_LOCAL_WATCHING_DIR")
-            .unwrap_or_else(|_| r"d:\downloads\Watching".to_string());
-        let base_path = std::path::Path::new(&base_dir);
-
-        // Canonicalize base path if it exists to make canonicalization comparisons exact
-        let canonical_base = if base_path.exists() {
-            base_path
-                .canonicalize()
-                .unwrap_or_else(|_| base_path.to_path_buf())
-        } else {
-            base_path.to_path_buf()
-        };
+        let base_dir = watching_base();
+        let playlist_dir = playlist_cache_dir(&base_dir, playlist);
 
         log::info!(
-            "file sync start: playlist={} round_entries={} local_base={:?}",
-            self.playlist().unwrap_or_default(),
+            "file sync start: playlist={} round_entries={} local_dir={:?}",
+            playlist,
             round.len(),
-            canonical_base
+            playlist_dir
         );
         self.player.show_text("Checking round cache...", 10000);
 
         let mut active_local_paths = std::collections::HashSet::new();
 
         for entry in round {
-            // Build the local path starting from canonical_base if possible
-            let mut local_path = canonical_base.clone();
-            local_path.push(&entry.show_name);
-            for part in entry.relative_path.split(['\\', '/']) {
-                if !part.is_empty() {
-                    local_path.push(part);
-                }
-            }
+            // The file the player is given is the file copied.
+            let local_path = std::path::PathBuf::from(&entry.absolute_path);
 
             active_local_paths.insert(comparable_path_key(&local_path));
 
@@ -1393,9 +1409,12 @@ impl Runner {
             }
         }
 
-        // Prune unused files in the watching directory
-        if base_path.exists() && base_path.is_dir() {
-            prune_unused_files(base_path, &active_local_paths);
+        if playlist_dir.is_dir() {
+            prune_unused_files(&playlist_dir, &active_local_paths);
+        }
+        match self.replica.playlists() {
+            Ok(playlists) => prune_unknown_playlists(&base_dir, &playlists),
+            Err(e) => log::warn!("playlists unreadable; old playlist folders kept: {e}"),
         }
 
         if report.incomplete() {
@@ -1424,6 +1443,33 @@ fn is_usable_cached_file(path: &std::path::Path) -> bool {
     std::fs::metadata(path)
         .map(|metadata| metadata.is_file() && metadata.len() > 0)
         .unwrap_or(false)
+}
+
+/// Delete everything directly in the watching cache that is not a current
+/// playlist's folder: a removed playlist's round, or anything left at the top.
+fn prune_unknown_playlists(base: &std::path::Path, playlists: &[String]) {
+    let keep: std::collections::HashSet<String> = playlists
+        .iter()
+        .map(|p| comparable_path_key(&playlist_cache_dir(base, p)))
+        .collect();
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.contains(&comparable_path_key(&path)) {
+            continue;
+        }
+        log::info!("Pruning cache of no current playlist: {:?}", path);
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(e) = removed {
+            log::warn!("could not prune {:?}: {e}", path);
+        }
+    }
 }
 
 fn prune_unused_files(dir: &std::path::Path, active_paths: &std::collections::HashSet<String>) {
@@ -1799,8 +1845,66 @@ mod tests {
         let show_name = "Dr. Katz";
         let relative_path = "S01\\E01.mkv";
 
-        let path = get_local_path(show_name, relative_path);
-        assert!(path.ends_with(std::path::Path::new("Dr. Katz").join("S01").join("E01.mkv")));
+        let path = get_local_path("nelson and corrina", show_name, relative_path);
+        assert!(
+            path.ends_with(
+                std::path::Path::new("nelson and corrina")
+                    .join("Dr. Katz")
+                    .join("S01")
+                    .join("E01.mkv")
+            )
+        );
+    }
+
+    #[test]
+    fn playlist_folders_are_valid_windows_names() {
+        let base = std::path::Path::new("cache");
+        assert_eq!(playlist_cache_dir(base, "a/b:c?"), base.join("a_b_c_"));
+        assert_eq!(
+            playlist_cache_dir(base, "trailing. "),
+            base.join("trailing")
+        );
+        assert_eq!(playlist_cache_dir(base, ""), base.join("_"));
+    }
+
+    #[test]
+    fn one_playlists_prune_keeps_every_other_playlists_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let playlists = ["background".to_string(), "interesting".to_string()];
+        let background = playlist_cache_dir(base, "background");
+        let interesting = playlist_cache_dir(base, "interesting")
+            .join("Show")
+            .join("E01.mkv");
+        let background_old = background.join("Show").join("old.mkv");
+        let background_now = background.join("Show").join("now.mkv");
+        let removed_playlist = playlist_cache_dir(base, "gone")
+            .join("Show")
+            .join("E01.mkv");
+        let loose = base.join("loose.mkv");
+        for file in [
+            &interesting,
+            &background_old,
+            &background_now,
+            &removed_playlist,
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+        std::fs::write(&loose, b"x").unwrap();
+
+        // background's round loads, and only now.mkv is in it.
+        prune_unused_files(
+            &background,
+            &std::collections::HashSet::from([comparable_path_key(&background_now)]),
+        );
+        prune_unknown_playlists(base, &playlists);
+
+        assert!(interesting.exists());
+        assert!(background_now.exists());
+        assert!(!background_old.exists());
+        assert!(!playlist_cache_dir(base, "gone").exists());
+        assert!(!loose.exists());
     }
 
     #[cfg(windows)]
