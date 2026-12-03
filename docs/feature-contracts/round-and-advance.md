@@ -96,6 +96,11 @@ under [Database outages](#database-outages).
   over another computer's progress.
 - The local media-file cache remains disposable. It does not contain library or
   watch-state authority.
+- Each playlist's round is cached in its own folder of the watching cache, so
+  playlists' caches never affect one another. Loading a round copies its files
+  into its playlist's folder and deletes only that folder's other files, so a
+  playlist switched away from keeps its round on disk and switching back plays
+  at once. A folder whose playlist no longer exists is deleted.
 
 - **Empty playlist (no active shows)**: `engine.next_round` returns `[]`; the runner treats the playlist as drained and waits until another playlist is chosen (L4).
 - **Database unreachable**: see [Database outages](#database-outages). Previously cached media is not treated as database state.

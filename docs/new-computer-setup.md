@@ -19,7 +19,7 @@ elsewhere.
 
 - Installed releases: `C:\Program Files\at-home\shows\<tag>`, with `current` the
   one in use
-- Local watching cache: `D:\Downloads\Watching`
+- Local watching cache: `D:\Downloads\Watching`, one folder per playlist
 - Release log: `%APPDATA%\shows\shows.log`
 
 If `SHOWS_LOCAL_WATCHING_DIR` is set, it overrides `D:\Downloads\Watching`.
