@@ -492,7 +492,7 @@ impl ControlServer {
         json!({
             "application": "shows-desktop",
             "protocol": shows_control::PROTOCOL_VERSION,
-            "build": option_env!("VERSION").unwrap_or("dev"),
+            "build": Some(buildinfo::tag()).filter(|tag| !tag.is_empty()).unwrap_or("dev"),
             "computer": std::env::var("COMPUTERNAME").unwrap_or_default(),
             "pid": std::process::id(),
         })

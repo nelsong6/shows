@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Its stamp (version, repo, build time), from ordos when it runs inside ordos (ORD-23).
+buildinfo = { git = "https://forgejo.romaine.life/ordos/buildinfo", tag = "v0.1.10" }
 chrono = "0.4.44"
 libloading = "0.9.0"
 log = "0.4.30"
