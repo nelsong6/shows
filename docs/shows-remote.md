@@ -1,9 +1,9 @@
 # Shows remote
 
 The terminal remote now lives in its own repository:
-[shows-remote](https://forgejo.romaine.life/nelsong6/shows-remote).
-Its [usage](https://forgejo.romaine.life/nelsong6/shows-remote/src/branch/main/docs/usage.md)
-and [client contract](https://forgejo.romaine.life/nelsong6/shows-remote/src/branch/main/docs/remote-control.md)
+[shows-remote](https://forgejo.romaine.life/ordos/shows-remote).
+Its [usage](https://forgejo.romaine.life/ordos/shows-remote/src/branch/main/docs/usage.md)
+and [client contract](https://forgejo.romaine.life/ordos/shows-remote/src/branch/main/docs/remote-control.md)
 are maintained there. The existing `shows-remote` command and at-menu entry
 launch the independently installed native client.
 

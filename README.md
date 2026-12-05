@@ -1,5 +1,9 @@
 # shows
 
+> A library of [ordos](https://forgejo.romaine.life/ordos/ordos): ordos is its first consumer,
+> and what ordos needs decides a change here. Repositories outside ordos use it too, from
+> `forgejo.romaine.life/ordos/shows`; what they need comes second.
+
 A Windows TV-show player that selects one episode from each active show, orders the round deterministically, advances watched episodes, and repeats.
 
 ## Architecture

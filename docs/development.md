@@ -38,7 +38,7 @@ Forgejo credential git already holds; `npm run fetch-fzt` refreshes them.
 
 ## Rust edits
 
-The terminal remote has its own [repository and development entry point](https://forgejo.romaine.life/nelsong6/shows-remote).
+The terminal remote has its own [repository and development entry point](https://forgejo.romaine.life/ordos/shows-remote).
 `desktop` builds the native
 shell and starts it under the tracked Vite environment. Native previews start
 paused and use the real local engine/cache; the first media cache pass may take

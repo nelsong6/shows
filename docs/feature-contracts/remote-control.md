@@ -1,6 +1,6 @@
 # Desktop remote-control boundary
 
-The independent [shows-remote client](https://forgejo.romaine.life/nelsong6/shows-remote)
+The independent [shows-remote client](https://forgejo.romaine.life/ordos/shows-remote)
 control an already running desktop. The desktop remains the sole owner of
 playback, the authoritative NAS database, round transitions and GPU captures.
 Client UI, transport, packaging and installation belong to the remote repository.
