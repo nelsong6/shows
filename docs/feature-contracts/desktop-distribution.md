@@ -1,7 +1,7 @@
 # Desktop distribution
 
 The player reaches every home PC the way the house's other apps do: at-update
-(`romaine-life/at-update`) installs each release this repository's `at-app.json`
+(`romaine-life/at-update`) installs each release this repository's `at-app.toml`
 declares, and the player's own `update` command moves the PC onto it.
 
 ## Release invariants
@@ -13,7 +13,7 @@ declares, and the player's own `update` command moves the PC onto it.
 - **R2. Signed Windows binaries.** CI signs the desktop executable and libmpv with
   the home code-signing identity, and at-update refuses a release whose programs
   don't carry it, before anything is written.
-- **R3. The manifest ships with the release.** at-update reads `at-app.json` at
+- **R3. The manifest ships with the release.** at-update reads `at-app.toml` at
   the release's tag, so a change to it takes effect with the release that carries
   it. The repository's `app` topic is what makes the release suite deliver it.
 

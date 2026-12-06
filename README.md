@@ -23,7 +23,7 @@ The historical Go/Cosmos service remains in the repository while the infrastruct
 
 ## Desktop distribution
 
-Each release CI builds from `main` reaches every home PC through at-update, the house's app installer: `at-app.json` declares the release's files, at-update installs them under `C:\Program Files\at-home\shows`, and the player's `update` command restarts an open player onto the new release, paused on its place. A PC that was off catches up at its next logon or resume. See [desktop distribution](./docs/feature-contracts/desktop-distribution.md) and [new-computer setup](./docs/new-computer-setup.md).
+Each release CI builds from `main` reaches every home PC through at-update, the house's app installer: `at-app.toml` declares the release's files, at-update installs them under `C:\Program Files\at-home\shows`, and the player's `update` command restarts an open player onto the new release, paused on its place. A PC that was off catches up at its next logon or resume. See [desktop distribution](./docs/feature-contracts/desktop-distribution.md) and [new-computer setup](./docs/new-computer-setup.md).
 
 ## Ordering
 
