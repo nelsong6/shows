@@ -124,7 +124,9 @@ impl RoundEndTracker {
 /// The playback operations the runner drives (implemented by the libmpv player;
 /// faked in tests).
 pub trait PlayerOps: Send + Sync {
-    fn play(&self, path: &str, mode: &str);
+    /// Replace the playlist with the round's files, in order, and start at
+    /// entry `start`: mpv opens that entry and no other.
+    fn load_round(&self, paths: &[&str], start: usize);
     fn playlist_clear(&self);
     fn show_text(&self, text: &str, duration_ms: i64);
     fn skip(&self);
@@ -537,8 +539,8 @@ impl Runner {
                 round.get(pos).map(|e| e.episode_id.as_str()).unwrap_or("")
             );
             self.load_cache(playlist.as_deref().unwrap_or_default(), &round, pos);
-            self.queue_round(&round);
-            self.player.set_playlist_pos(pos);
+            let paths: Vec<&str> = round.iter().map(|ep| ep.absolute_path.as_str()).collect();
+            self.player.load_round(&paths, pos);
             if let Some(cb) = &self.cb.on_round {
                 cb(&round, pos);
             }
@@ -906,11 +908,17 @@ impl Runner {
 
     // ── playback callbacks (mpv event thread; keep fast + local) ─────────
     /// The player is about to open round entry `pos`, the file at `path`, and
-    /// holds the load, numbered `load`, until [`PlayerOps::release_load`]: at
-    /// once when the file is in the watching cache, otherwise once it is
-    /// copied.
-    pub fn on_load(&self, pos: usize, path: &str, load: u64) {
-        self.copier.hold(pos, path, load);
+    /// holds the load numbered `load`. True when it may open now, its file
+    /// being in the watching cache; otherwise the copier releases it through
+    /// [`PlayerOps::release_load`] once copied.
+    pub fn on_load(&self, pos: usize, path: &str, load: u64) -> bool {
+        self.copier.hold(pos, path, load)
+    }
+
+    /// The player dropped the held load numbered `load`: playback moved on
+    /// before it opened, so nothing waits on its copy (contract C4).
+    pub fn on_load_dropped(&self, load: u64) {
+        self.copier.abandon(load);
     }
 
     /// The queued file at `pos` opened — mark it now-playing, note reachable
@@ -1349,15 +1357,6 @@ impl Runner {
         );
         self.copier.set_round(items, pos);
     }
-
-    fn queue_round(&self, round: &[RoundEntry]) {
-        for (i, ep) in round.iter().enumerate() {
-            self.player.play(
-                &ep.absolute_path,
-                if i == 0 { "replace" } else { "append-play" },
-            );
-        }
-    }
 }
 
 /// Delete everything directly in the watching cache that is not a current
@@ -1429,6 +1428,8 @@ mod tests {
         sub: Mutex<Option<String>>,
         audio: Mutex<Option<String>>,
         playlist_pos: Mutex<Option<usize>>,
+        /// The start entry of the last round loaded.
+        started_at: Mutex<Option<usize>>,
         on_wait: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
     impl FakePlayer {
@@ -1437,7 +1438,9 @@ mod tests {
         }
     }
     impl PlayerOps for FakePlayer {
-        fn play(&self, _p: &str, _m: &str) {}
+        fn load_round(&self, _paths: &[&str], start: usize) {
+            *self.started_at.lock().unwrap() = Some(start);
+        }
         fn playlist_clear(&self) {
             self.clears.fetch_add(1, Ordering::SeqCst);
         }
@@ -2056,6 +2059,37 @@ mod tests {
         run.run_loop();
         assert!(watched(&r, "a").is_some());
         assert!(watched(&r, "b").is_some());
+    }
+
+    #[test]
+    fn a_round_starts_at_its_saved_place_with_no_other_entry_opened() {
+        // SHOWS-37: the round is handed to the player with its start, so mpv
+        // opens the saved episode first; never entry 0 and then a jump.
+        let r = replica(&[
+            show("s1", "nelson", &["a"]),
+            show("s2", "nelson", &["b"]),
+            show("s3", "nelson", &["c"]),
+        ]);
+        let p = Arc::new(FakePlayer::default());
+        let stop = StopFlag::new();
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            stop.clone(),
+            Callbacks::default(),
+        );
+        let (_, round, _) = run.next_round_from_db().unwrap();
+        r.set_round_playing(&round[2].episode_id, "nelson").unwrap();
+        let stop2 = stop.clone();
+        p.set_on_wait(Box::new(move || stop2.set()));
+        run.run_loop();
+        assert_eq!(*p.started_at.lock().unwrap(), Some(2));
+        assert_eq!(
+            *p.playlist_pos.lock().unwrap(),
+            None,
+            "no jump after the load"
+        );
     }
 
     #[test]
