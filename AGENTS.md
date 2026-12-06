@@ -36,7 +36,6 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     engine.rs         pure round/advance/defer engine
     runner.rs         round-robin runner and local media cache orchestration
     model.rs          persisted row types
-control/              shows-control; typed control protocol and client
 desktop/              shows-desktop; Windows shell and the only unsafe code
   build.rs            builds the React overlay into a release
   src/
@@ -79,14 +78,15 @@ Library import is in-app. Folder scanning derives backslash-joined `relative_pat
 
 The localhost control server exposes `GET /status/stream` as the React overlay's live SSE feed, `GET /status` as an on-demand snapshot, and the playback/library control routes in `desktop/src/webserver.rs`. Database status includes the authoritative path and shared revision.
 
-Logs are the estate's log line (`romaine-life/logline`, through `desktop/src/logging.rs`), info and above, each message masked with `logline::redact`. Debug runs write them to stderr. Release builds append to `%APPDATA%\shows\shows.log`, which log-ship sends to the NAS's pile. Every panic is logged there at error level with its message, location and thread.
+Logs are the estate's log line (`ordos/logline`, through `desktop/src/logging.rs`), info and above, each message masked with `logline::redact`. Debug runs write them to stderr. Release builds append to `%APPDATA%\shows\shows.log`, which log-ship sends to the NAS's pile. Every panic is logged there at error level with its message, location and thread.
 
 The overlay's control listener is loopback-only at `127.0.0.1:45831` (`SHOWS_CONTROL_PORT`
 overrides the port). `shows-remote` controls an already running desktop from another PC
 at the network listener on port 45832 (`SHOWS_REMOTE_PORT`), which serves only the
 remote's routes and needs a token OpenBao signed. Its source and releases live in
-`nelsong6/shows-remote`; this repository owns the protocol-1 `shows-control` crate and
-HTTP endpoints. See `docs/feature-contracts/remote-control.md`.
+`ordos/shows-remote`. The protocol-1 `shows-control` crate is a library of ordos at
+`ordos/shows-control`, which this repository pins by tag; this repository owns the HTTP
+endpoints that serve it. See `docs/feature-contracts/remote-control.md`.
 
 ## New computer setup
 

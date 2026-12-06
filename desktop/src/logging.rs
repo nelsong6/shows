@@ -1,5 +1,5 @@
 //! The desktop's log: every `log::` record from shows-core and this crate, written
-//! as the estate's one log line (romaine-life/logline, AHT-204):
+//! as the estate's one log line (ordos/logline, AHT-204):
 //!
 //! ```text
 //! 2026-11-26T14:02:11.408-08:00 pid=1234 info "database S:\\shows.db reachable again" target=shows_core::replica

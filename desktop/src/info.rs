@@ -18,12 +18,19 @@ struct Stamp<'a> {
     built: Option<&'a str>,
 }
 
-const BUILD: Stamp = Stamp {
-    repo: option_env!("GITHUB_REPOSITORY"),
-    server: option_env!("GITHUB_SERVER_URL"),
-    version: option_env!("VERSION"),
-    built: option_env!("BUILD_TIME"),
-};
+/// This build's stamp, from buildinfo: the one ordos gave this role when it started (its
+/// component's own release), or the one compiled into a build made on its own. Read at run
+/// time, so ordos's build passes no per-release value to this crate's compile, which
+/// recompiled it on every release (ORD-23).
+fn build() -> Stamp<'static> {
+    let given = |value: &'static str| (!value.is_empty()).then_some(value);
+    Stamp {
+        repo: given(buildinfo::repo()),
+        server: given(buildinfo::server()),
+        version: given(buildinfo::tag()),
+        built: given(buildinfo::built()),
+    }
+}
 
 fn present(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
@@ -73,7 +80,7 @@ fn facts(stamp: Stamp, exe: io::Result<PathBuf>, repos: &Path) -> Value {
 }
 
 pub fn info() -> Value {
-    facts(BUILD, std::env::current_exe(), Path::new(REPOS))
+    facts(build(), std::env::current_exe(), Path::new(REPOS))
 }
 
 #[cfg(test)]
@@ -91,17 +98,17 @@ mod tests {
         let repos = std::env::temp_dir().join(format!("shows-info-{}", std::process::id()));
         std::fs::create_dir_all(repos.join("shows").join(".git")).unwrap();
         let stamp = Stamp {
-            repo: Some("nelsong6/shows"),
+            repo: Some("ordos/shows"),
             server: Some("https://forgejo.romaine.life/"),
             version: Some("v0.1.9"),
             built: Some("1763300000"),
         };
         let facts = facts(stamp, exe(), &repos);
         std::fs::remove_dir_all(&repos).unwrap();
-        assert_eq!(facts["repo"], "nelsong6/shows");
+        assert_eq!(facts["repo"], "ordos/shows");
         assert_eq!(
             facts["repo_url"],
-            "https://forgejo.romaine.life/nelsong6/shows"
+            "https://forgejo.romaine.life/ordos/shows"
         );
         assert_eq!(facts["version"], "v0.1.9");
         assert_eq!(facts["built_unix"], 1763300000);
