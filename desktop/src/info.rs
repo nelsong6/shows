@@ -98,17 +98,17 @@ mod tests {
         let repos = std::env::temp_dir().join(format!("shows-info-{}", std::process::id()));
         std::fs::create_dir_all(repos.join("shows").join(".git")).unwrap();
         let stamp = Stamp {
-            repo: Some("ordos/shows"),
+            repo: Some("nelsong6/shows"),
             server: Some("https://forgejo.romaine.life/"),
             version: Some("v0.1.9"),
             built: Some("1763300000"),
         };
         let facts = facts(stamp, exe(), &repos);
         std::fs::remove_dir_all(&repos).unwrap();
-        assert_eq!(facts["repo"], "ordos/shows");
+        assert_eq!(facts["repo"], "nelsong6/shows");
         assert_eq!(
             facts["repo_url"],
-            "https://forgejo.romaine.life/ordos/shows"
+            "https://forgejo.romaine.life/nelsong6/shows"
         );
         assert_eq!(facts["version"], "v0.1.9");
         assert_eq!(facts["built_unix"], 1763300000);
