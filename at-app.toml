@@ -1,0 +1,14 @@
+schema = 1
+
+[apps.shows]
+entry = "shows-desktop.exe"
+
+[apps.shows.assets]
+"shows-desktop-windows-amd64.exe" = "shows-desktop.exe"
+"libmpv-2.dll" = "libmpv-2.dll"
+
+[apps.shows.registers]
+logs = ['%APPDATA%\shows\shows.log']
+
+[apps.shows.handoff]
+command = ["update", "{current}"]

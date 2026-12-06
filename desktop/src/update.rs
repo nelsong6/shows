@@ -1,4 +1,4 @@
-//! `shows-desktop update <current>`: at-update's hand-off (`at-app.json`), run from the
+//! `shows-desktop update <current>`: at-update's hand-off (`at-app.toml`), run from the
 //! new release once at-update has switched `current` to it, on every PC it installs on.
 //!
 //! It moves this PC onto the release in `current`:

@@ -48,7 +48,7 @@ desktop/              shows-desktop; Windows shell and the only unsafe code
 frontend/             Vite, React, and TypeScript overlay
 docs/
   feature-contracts/  durable behavior and UI contracts
-at-app.json           at-update's manifest: how every home PC installs a release
+at-app.toml           at-update's manifest: how every home PC installs a release
 scripts/              development loop and library audit
 ```
 
@@ -130,4 +130,4 @@ closed. Preview code never replaces the installed release.
 
 ## Release
 
-CI comes from pipeline-templates' suites, selected by this repository's topics (infra-bootstrap's `tofu/forgejo-repositories.tf`). The release builds on Windows, where `desktop/build.rs` embeds the React distribution, signs the desktop and `libmpv-2.dll` (the mpv build `release/dependencies.json` names by address and SHA-256, downloaded through Artifact Keeper), and publishes them in a Forgejo Release as `shows-desktop-windows-amd64.exe` and `libmpv-2.dll`. The `app` topic has the release suite run at-update on every home PC, which installs them as `at-app.json` declares, as `shows-desktop.exe` and `libmpv-2.dll` in `C:\Program Files\at-home\shows\<tag>`, and runs `shows-desktop update` to move the PC onto it (`docs/feature-contracts/desktop-distribution.md`). The independent remote is never compiled or bundled here. The desktop is not deployed to AKS.
+CI comes from pipeline-templates' suites, selected by this repository's topics (infra-bootstrap's `tofu/forgejo-repositories.tf`). The release builds on Windows, where `desktop/build.rs` embeds the React distribution, signs the desktop and `libmpv-2.dll` (the mpv build `release/dependencies.json` names by address and SHA-256, downloaded through Artifact Keeper), and publishes them in a Forgejo Release as `shows-desktop-windows-amd64.exe` and `libmpv-2.dll`. The `app` topic has the release suite run at-update on every home PC, which installs them as `at-app.toml` declares, as `shows-desktop.exe` and `libmpv-2.dll` in `C:\Program Files\at-home\shows\<tag>`, and runs `shows-desktop update` to move the PC onto it (`docs/feature-contracts/desktop-distribution.md`). The independent remote is never compiled or bundled here. The desktop is not deployed to AKS.
