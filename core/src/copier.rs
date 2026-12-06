@@ -192,11 +192,13 @@ impl Copier {
                 _ => true,
             }
         };
+        // Wake the copier either way: playback has moved, so the window has
+        // too, and the episodes now ahead may be uncopied (SHOWS-35).
+        self.cv.notify_all();
         if release_now {
             (self.release)(hook);
         } else {
             log::info!("load held for its copy: entry {index} {path}");
-            self.cv.notify_all();
         }
         self.report();
     }
@@ -620,6 +622,32 @@ mod tests {
         assert!(!locals[0].exists());
         assert!(!locals[WINDOW + 1].exists());
         assert!(!locals[WINDOW + 2].exists());
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn playing_a_copied_episode_moves_the_window_ahead() {
+        // SHOWS-35: the window was copied and the rest of the round checked,
+        // so the copier sleeps. Playing on into episodes already copied must
+        // wake it to copy the ones the window now reaches.
+        let rig = Rig::new();
+        let round = rig.round(WINDOW + 2, 10);
+        let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
+        rig.copier.set_round(round, 0);
+        rig.copier.spawn();
+        rig.wait_until("the first window and the check", || {
+            let s = rig.copier.state.lock().unwrap();
+            !s.states
+                .iter()
+                .any(|st| matches!(st, FileState::Unknown | FileState::Copying))
+        });
+        assert!(!locals[WINDOW].exists());
+
+        rig.copier.hold(2, &locals[2].to_string_lossy(), 9);
+        assert_eq!(rig.released(), vec![9]);
+        rig.wait_until("the window two on", || {
+            locals[WINDOW].exists() && locals[WINDOW + 1].exists()
+        });
         rig.copier.stop();
     }
 
