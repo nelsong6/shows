@@ -8,7 +8,8 @@ are maintained there. The existing `shows-remote` command and at-menu entry
 launch the independently installed native client.
 
 The desktop owns playback, NAS state, GPU preview capture and the protocol-1
-HTTP/SSE contract. It keeps the `shows-control` crate, which the remote
-pins by immutable Git revision. Desktop releases contain the player and libmpv;
+HTTP/SSE contract. The `shows-control` crate that defines it is a library of ordos,
+[ordos/shows-control](https://forgejo.romaine.life/ordos/shows-control): the desktop pins its
+release tag, and the remote takes it inside ordos. Desktop releases contain the player and libmpv;
 remote releases contain the client and signed installers. Neither release
 requires rebuilding the other application.

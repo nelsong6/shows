@@ -1558,10 +1558,10 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "shows-control"
 version = "0.1.0"
+source = "git+https://forgejo.romaine.life/ordos/shows-control?tag=v0.1.0#2607406819509f334b1b12f6d69ae4b0f9bad8b0"
 dependencies = [
  "serde",
  "serde_json",
- "tiny_http",
  "ureq",
 ]
 
