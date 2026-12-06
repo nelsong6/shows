@@ -55,11 +55,12 @@ with the installed bundle's `libmpv-2.dll` on PATH, run:
 cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-desktop gl::tests::preview_preserves_rendered_video_orientation -- --ignored
 ```
 
-The load hold (contract C1, C4) has its own libmpv tests, with no video, audio
-or window: generated tones and WAV files stand in for episodes.
+The load hold, its hand-over to the copier and the round's start (contract C1,
+C2, C4, C7) have their own libmpv tests, with no video, audio or window:
+generated tones and WAV files stand in for episodes.
 
 ```powershell
-cargo test --locked -j 4 --target-dir D:gentsuild\shows\cargo -p shows-desktop player::tests -- --ignored
+cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-desktop player::tests -- --ignored
 ```
 
 The orientation test uses a hidden GPU surface and an isolated white-top/black-bottom image,

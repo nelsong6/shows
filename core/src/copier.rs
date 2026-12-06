@@ -6,11 +6,18 @@
 //! in this order: the episode a load is waiting on, then the window (the
 //! episode playing and the [`WINDOW`] − 1 after it, in play order), then a
 //! check of every other round entry, so the overlay can say which are already
-//! here. A copy in flight always finishes, whatever playback does meanwhile.
+//! here.
+//!
+//! A copy goes on only while its episode is wanted: the one a load waits on,
+//! or in the window when no load waits on another. Playback passing it, a
+//! load waiting on another episode, or another round loading stops it at its
+//! next chunk, so skipping never waits on an episode left behind (Nelson,
+//! 2026-12-05, kb `shows-skip-never-waits-on-passed-copy`).
 //!
 //! A copy goes to `<file>.partial` and is renamed into place once whole, so a
-//! file under its own name is complete; a copy cut short (the app closing) is
-//! carried on from where it stopped, never started over.
+//! file under its own name is complete; a copy cut short (stopped for another,
+//! or the app closing) is kept and carried on from where it stopped if its
+//! episode is wanted again, never started over.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -83,6 +90,7 @@ pub struct CacheReport {
     pub sync: FileSyncReport,
 }
 
+/// Let the player open the held load numbered by its argument.
 pub type Release = Box<dyn Fn(u64) + Send + Sync>;
 pub type OnReport = Box<dyn Fn(&CacheReport) + Send + Sync>;
 
@@ -103,6 +111,10 @@ struct State {
     /// Files this round copied.
     copied: usize,
     stopped: bool,
+    /// Something the overlay shows changed outside the copier's thread, which
+    /// reports it: [`Copier::hold`] and [`Copier::abandon`] run inside the
+    /// player's hand-over of a load and call nothing outside the copier.
+    changed: bool,
 }
 
 pub struct Copier {
@@ -115,10 +127,24 @@ pub struct Copier {
 
 /// What a copy pass ended with.
 enum Fetched {
-    Ready { copied: bool },
+    Ready {
+        copied: bool,
+    },
     Absent,
     Missing(String),
     Failed(String),
+    /// The copy stopped because its episode is no longer wanted; its
+    /// `.partial` stays.
+    Unwanted,
+    Stopped,
+}
+
+/// How a copy ended.
+enum CopyEnd {
+    Done,
+    /// Not wanted any more, for this reason.
+    Unwanted(&'static str),
+    /// The app is closing.
     Stopped,
 }
 
@@ -134,6 +160,7 @@ impl Copier {
                 copying: None,
                 copied: 0,
                 stopped: false,
+                changed: false,
             }),
             cv: Condvar::new(),
             release,
@@ -154,8 +181,8 @@ impl Copier {
             .expect("spawn cache copier");
     }
 
-    /// The round now loaded, with playback starting at `pos`. Files of the old
-    /// round still being copied finish; nothing of theirs is waited on.
+    /// The round now loaded, with playback starting at `pos`. A copy of the
+    /// old round stops at its next chunk, its `.partial` kept.
     pub fn set_round(&self, round: Vec<CopyItem>, pos: usize) {
         {
             let mut s = self.state.lock().unwrap();
@@ -171,36 +198,54 @@ impl Copier {
     }
 
     /// The player is about to load round entry `index`, the file at `path`,
-    /// and holds the load as `hook`. Released at once when the file is whole
-    /// on disk, isn't the round's, or is missing from the NAS (the load then
-    /// fails as it would have); otherwise released once it has been copied.
-    pub fn hold(&self, index: usize, path: &str, hook: u64) {
-        let release_now = {
+    /// and holds the load numbered `load`. True when it may open now: the file
+    /// is whole on disk, isn't the round's, or is missing from the NAS (the
+    /// load then fails as it would have). Otherwise the copier lets it go
+    /// through [`Release`] once its file is copied, or forgets it on
+    /// [`Copier::abandon`].
+    ///
+    /// The player calls this inside its hand-over of the load, which
+    /// navigation waits on, so it only records the load and wakes the
+    /// copier's thread, which reports it. Playback has moved, so the window
+    /// has too (SHOWS-35).
+    pub fn hold(&self, index: usize, path: &str, load: u64) -> bool {
+        let (open_now, why) = {
             let mut s = self.state.lock().unwrap();
             s.held = None;
+            s.changed = true;
             match s.round.get(index) {
                 Some(item) if item.local == Path::new(path) => {
                     s.pos = index;
                     match s.states[index] {
-                        FileState::Ready | FileState::Missing(_) => true,
+                        FileState::Ready => (true, "on disk"),
+                        FileState::Missing(_) => (true, "not on the NAS"),
                         _ => {
-                            s.held = Some(Held { index, hook });
-                            false
+                            s.held = Some(Held { index, hook: load });
+                            (false, "waiting for its copy")
                         }
                     }
                 }
-                _ => true,
+                _ => (true, "not this round's entry"),
             }
         };
-        // Wake the copier either way: playback has moved, so the window has
-        // too, and the episodes now ahead may be uncopied (SHOWS-35).
         self.cv.notify_all();
-        if release_now {
-            (self.release)(hook);
-        } else {
-            log::info!("load held for its copy: entry {index} {path}");
-        }
-        self.report();
+        log::info!("load {load}: entry {index} {path}: {why}");
+        open_now
+    }
+
+    /// The player dropped the held load numbered `load`: playback moved on
+    /// before it opened, so it is no longer waited on.
+    pub fn abandon(&self, load: u64) {
+        let index = {
+            let mut s = self.state.lock().unwrap();
+            if !s.held.as_ref().is_some_and(|held| held.hook == load) {
+                return;
+            }
+            s.changed = true;
+            s.held.take().map(|held| held.index)
+        };
+        self.cv.notify_all();
+        log::info!("load {load}: entry {index:?} dropped by the player");
     }
 
     /// Stop copying and let a held load go: the app is closing.
@@ -224,6 +269,13 @@ impl Copier {
                     if s.stopped {
                         return;
                     }
+                    if s.changed {
+                        s.changed = false;
+                        drop(s);
+                        self.report();
+                        s = self.state.lock().unwrap();
+                        continue;
+                    }
                     let now = Instant::now();
                     if let Some((index, copy)) = next_task(&s, now) {
                         s.states[index] = FileState::Copying;
@@ -235,7 +287,7 @@ impl Copier {
                     };
                 }
             };
-            let fetched = self.fetch(&item, copy);
+            let fetched = self.fetch(&item, copy, generation, index);
             if matches!(fetched, Fetched::Stopped) {
                 return;
             }
@@ -252,7 +304,7 @@ impl Copier {
                             }
                             FileState::Ready
                         }
-                        Fetched::Absent => FileState::Absent,
+                        Fetched::Absent | Fetched::Unwanted => FileState::Absent,
                         Fetched::Missing(reason) => FileState::Missing(reason),
                         Fetched::Failed(reason) => {
                             log::warn!("copy failed: {:?}: {reason}", item.source);
@@ -280,8 +332,9 @@ impl Copier {
         }
     }
 
-    /// Check `item`'s file, and copy it when `copy` and it isn't whole here.
-    fn fetch(&self, item: &CopyItem, copy: bool) -> Fetched {
+    /// Check `item`'s file, entry `index` of round `generation`, and copy it
+    /// when `copy` and it isn't whole here.
+    fn fetch(&self, item: &CopyItem, copy: bool, generation: u64, index: usize) -> Fetched {
         let local_len = fs::metadata(&item.local)
             .ok()
             .filter(|m| m.is_file())
@@ -315,19 +368,30 @@ impl Copier {
             item.source,
             item.local
         );
-        match self.copy(item, total) {
-            Ok(true) => {
+        match self.copy(item, total, generation, index) {
+            Ok(CopyEnd::Done) => {
                 log::info!("copy done: {:?}", item.local);
                 Fetched::Ready { copied: true }
             }
-            Ok(false) => Fetched::Stopped,
+            Ok(CopyEnd::Unwanted(why)) => {
+                log::info!("copy stopped, its part kept: {:?}: {why}", item.local);
+                Fetched::Unwanted
+            }
+            Ok(CopyEnd::Stopped) => Fetched::Stopped,
             Err(e) => Fetched::Failed(format!("The copy to this PC stopped: {}", plain(&e))),
         }
     }
 
-    /// Copy `item` into place through its `.partial` file, carrying on from
-    /// what an earlier copy left there. False when stopped part way.
-    fn copy(&self, item: &CopyItem, total: u64) -> io::Result<bool> {
+    /// Copy `item`, entry `index` of round `generation`, into place through its
+    /// `.partial` file, carrying on from what an earlier copy left there. It
+    /// checks before each chunk that the episode is still wanted.
+    fn copy(
+        &self,
+        item: &CopyItem,
+        total: u64,
+        generation: u64,
+        index: usize,
+    ) -> io::Result<CopyEnd> {
         if let Some(parent) = item.local.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -348,8 +412,14 @@ impl Copier {
         let mut last_report = Instant::now() - REPORT_EVERY;
         let mut buf = vec![0u8; CHUNK];
         loop {
-            if self.state.lock().unwrap().stopped {
-                return Ok(false);
+            {
+                let s = self.state.lock().unwrap();
+                if s.stopped {
+                    return Ok(CopyEnd::Stopped);
+                }
+                if let Err(why) = wanted(&s, generation, index) {
+                    return Ok(CopyEnd::Unwanted(why));
+                }
             }
             if last_report.elapsed() >= REPORT_EVERY {
                 last_report = Instant::now();
@@ -384,7 +454,7 @@ impl Copier {
             )));
         }
         fs::rename(&partial, &item.local)?;
-        Ok(true)
+        Ok(CopyEnd::Done)
     }
 
     fn report(&self) {
@@ -419,6 +489,28 @@ fn next_task(s: &State, now: Instant) -> Option<(usize, bool)> {
         .iter()
         .position(|state| matches!(state, FileState::Unknown))
         .map(|i| (i, false))
+}
+
+/// Whether entry `index` of round `generation` is still worth copying: the
+/// load waiting is on it, or no load waits on another and it is in the window.
+/// Playback passing it means the viewer won't watch it now, so it gets no
+/// priority at all (kb `shows-skip-never-waits-on-passed-copy`).
+fn wanted(s: &State, generation: u64, index: usize) -> Result<(), &'static str> {
+    if s.generation != generation {
+        return Err("another round loaded");
+    }
+    match &s.held {
+        Some(held) if held.index == index => return Ok(()),
+        Some(_) => return Err("a load is waiting on another episode"),
+        None => {}
+    }
+    if index < s.pos {
+        return Err("playback passed it");
+    }
+    if index >= s.pos + WINDOW {
+        return Err("playback moved back, out of the window's reach");
+    }
+    Ok(())
 }
 
 /// How long until a failed copy that is still wanted is due again.
@@ -523,6 +615,7 @@ fn share_answers(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
 
     struct Rig {
         _dir: tempfile::TempDir,
@@ -643,8 +736,7 @@ mod tests {
         });
         assert!(!locals[WINDOW].exists());
 
-        rig.copier.hold(2, &locals[2].to_string_lossy(), 9);
-        assert_eq!(rig.released(), vec![9]);
+        assert!(rig.copier.hold(2, &locals[2].to_string_lossy(), 9));
         rig.wait_until("the window two on", || {
             locals[WINDOW].exists() && locals[WINDOW + 1].exists()
         });
@@ -652,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_already_whole_releases_its_load_at_once() {
+    fn a_file_already_whole_opens_at_once() {
         let rig = Rig::new();
         let round = rig.round(1, 10);
         let local = round[0].local.clone();
@@ -664,8 +756,11 @@ mod tests {
             matches!(rig.copier.state.lock().unwrap().states[0], FileState::Ready)
         });
 
-        rig.copier.hold(0, &local.to_string_lossy(), 3);
-        assert_eq!(rig.released(), vec![3]);
+        assert!(rig.copier.hold(0, &local.to_string_lossy(), 3));
+        assert!(
+            rig.released().is_empty(),
+            "it opens now, not through a release"
+        );
         rig.copier.stop();
     }
 
@@ -727,9 +822,9 @@ mod tests {
         let rig = Rig::new();
         let round = rig.round(1, 10);
         rig.copier.set_round(round, 0);
-        rig.copier.hold(0, "somewhere-else.mkv", 4);
-        rig.copier.hold(9, "out-of-the-round.mkv", 6);
-        assert_eq!(rig.released(), vec![4, 6]);
+        assert!(rig.copier.hold(0, "somewhere-else.mkv", 4));
+        assert!(rig.copier.hold(9, "out-of-the-round.mkv", 6));
+        assert!(rig.copier.state.lock().unwrap().held.is_none());
     }
 
     #[test]
@@ -738,15 +833,138 @@ mod tests {
         let round = rig.round(2, 10);
         let (a, b) = (round[0].local.clone(), round[1].local.clone());
         rig.copier.set_round(round, 0);
-        rig.copier.hold(0, &a.to_string_lossy(), 1);
-        rig.copier.hold(1, &b.to_string_lossy(), 2);
+        assert!(!rig.copier.hold(0, &a.to_string_lossy(), 1));
+        assert!(!rig.copier.hold(1, &b.to_string_lossy(), 2));
         rig.copier.spawn();
 
         // The newer hold is the one waited on; the one before it was let go
-        // by the player when it moved on.
+        // by the player when it moved on, and playback has passed it.
         rig.wait_until("the release", || rig.released() == vec![2]);
+        rig.wait_until("the check", || {
+            let s = rig.copier.state.lock().unwrap();
+            !s.states
+                .iter()
+                .any(|st| matches!(st, FileState::Unknown | FileState::Copying))
+        });
         assert!(b.exists());
         assert!(!a.exists());
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn an_abandoned_load_is_never_released() {
+        let rig = Rig::new();
+        let round = rig.round(1, 10);
+        let local = round[0].local.clone();
+        rig.copier.set_round(round, 0);
+        assert!(!rig.copier.hold(0, &local.to_string_lossy(), 4));
+        rig.copier.abandon(4);
+        rig.copier.spawn();
+
+        // Still the window's, so it is copied; nothing waits on it.
+        rig.wait_until("the copy", || local.exists());
+        rig.wait_until("the check", || {
+            let s = rig.copier.state.lock().unwrap();
+            matches!(s.states[0], FileState::Ready)
+        });
+        assert!(rig.released().is_empty());
+        rig.copier.stop();
+    }
+
+    /// Hold the copier's thread at the start of the first copy, until the
+    /// test lets it read on: a copy in flight, caught without timing. The
+    /// list is the order copies started in (each reports as it starts).
+    fn gate_first_copy(
+        rig: &Rig,
+    ) -> (
+        mpsc::Receiver<String>,
+        mpsc::Sender<()>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let (copying_tx, copying) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let (copying_tx, go_rx) = (Mutex::new(Some(copying_tx)), Mutex::new(go_rx));
+        let started = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order = started.clone();
+        rig.copier.set_on_report(Box::new(move |report| {
+            let Some(progress) = &report.copying else {
+                return;
+            };
+            {
+                let mut order = order.lock().unwrap();
+                if order.last() != Some(&progress.episode_id) {
+                    order.push(progress.episode_id.clone());
+                }
+            }
+            if let Some(tx) = copying_tx.lock().unwrap().take() {
+                tx.send(progress.episode_id.clone()).unwrap();
+                go_rx.lock().unwrap().recv().unwrap();
+            }
+        }));
+        (copying, go, started)
+    }
+
+    #[test]
+    fn skipping_past_an_episode_stops_its_copy_and_never_waits_on_it() {
+        // Nelson, 2026-12-05: "skipping shouldn't mean you have to wait if the
+        // user has indicated they aren't going to watch it."
+        let rig = Rig::new();
+        let round = rig.round(3, 10);
+        // Bigger than a chunk, so the copy is caught part way.
+        let total = CHUNK + 1000;
+        fs::write(&round[0].source, vec![7u8; total]).unwrap();
+        let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
+        let (copying, go, _) = gate_first_copy(&rig);
+        rig.copier.set_round(round, 0);
+        assert!(!rig.copier.hold(0, &locals[0].to_string_lossy(), 1));
+        rig.copier.spawn();
+
+        assert_eq!(copying.recv().unwrap(), "e0");
+        // The viewer skips to e1 while e0 copies.
+        assert!(!rig.copier.hold(1, &locals[1].to_string_lossy(), 2));
+        go.send(()).unwrap();
+
+        rig.wait_until("e1's release", || rig.released() == vec![2]);
+        rig.wait_until("the check", || {
+            let s = rig.copier.state.lock().unwrap();
+            !s.states
+                .iter()
+                .any(|st| matches!(st, FileState::Unknown | FileState::Copying))
+        });
+        // e0 stopped part way; its part stays, and nothing takes it up.
+        assert!(!locals[0].exists());
+        let part = fs::metadata(partial_path(&locals[0])).unwrap().len();
+        assert!(part > 0 && part < total as u64, "{part} of {total}");
+        assert!(locals[1].exists() && locals[2].exists());
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn a_window_copy_gives_way_to_a_waiting_load_and_then_carries_on() {
+        let rig = Rig::new();
+        let round = rig.round(WINDOW + 3, 10);
+        let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
+        // Playing e3: e3 and e4 are here, e5 is next to copy.
+        for i in [3, 4] {
+            fs::create_dir_all(locals[i].parent().unwrap()).unwrap();
+            fs::write(&locals[i], vec![i as u8; 10]).unwrap();
+        }
+        let big = vec![5u8; CHUNK + 1000];
+        fs::write(&round[5].source, &big).unwrap();
+        let (copying, go, started) = gate_first_copy(&rig);
+        rig.copier.set_round(round, 3);
+        rig.copier.spawn();
+
+        assert_eq!(copying.recv().unwrap(), "e5");
+        // The viewer steps back to e2, not on disk: e5 is still in the window.
+        assert!(!rig.copier.hold(2, &locals[2].to_string_lossy(), 7));
+        go.send(()).unwrap();
+
+        rig.wait_until("e2's release", || rig.released() == vec![7]);
+        rig.wait_until("e5 whole", || locals[5].exists());
+        assert_eq!(fs::read(&locals[5]).unwrap(), big);
+        // e2 went first, then e5 carried on.
+        assert_eq!(started.lock().unwrap()[..3], ["e5", "e2", "e5"]);
         rig.copier.stop();
     }
 

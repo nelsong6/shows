@@ -262,7 +262,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         && !v.is_empty()
     {
         log::info!("SHOWS_TEST_VIDEO: {v}");
-        player.play(&v, "replace");
+        player.load_round(&[v.as_str()], 0);
     }
 
     // Runner pushes phase/round/advance into the control server's status.
@@ -412,6 +412,10 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     {
         let r = runner.clone();
         player.set_on_load(Box::new(move |pos, path, hook| r.on_load(pos, &path, hook)));
+    }
+    {
+        let r = runner.clone();
+        player.set_on_load_dropped(Box::new(move |load| r.on_load_dropped(load)));
     }
     {
         let r = runner.clone();
