@@ -608,7 +608,13 @@ mod tests {
 
     /// A real libmpv with no video, audio or window, playing generated tones.
     fn headless() -> Arc<Player> {
-        let handle = Arc::new(Handle::create(crate::mpv::Api::load().unwrap()).unwrap());
+        let api = crate::mpv::Api::load().unwrap_or_else(|e| {
+            panic!(
+                "libmpv-2.dll isn't on PATH ({e}): CI and pull-request check put the release's \
+                 there; by hand, use scripts/dev-shows.ps1 test (docs/development.md)"
+            )
+        });
+        let handle = Arc::new(Handle::create(api).unwrap());
         handle.set_property_checked("vo", "null").unwrap();
         handle.set_property_checked("ao", "null").unwrap();
         handle.set_property_checked("pause", "no").unwrap();
@@ -656,7 +662,6 @@ mod tests {
     const HELD: Duration = Duration::from_secs(1);
 
     #[test]
-    #[ignore = "Requires libmpv-2.dll"]
     fn a_round_opens_only_its_start_entry() {
         // SHOWS-37: the round goes to mpv with its start, so the saved episode
         // is the first and only load, including over a round already playing.
@@ -687,7 +692,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires libmpv-2.dll"]
     fn a_load_dropped_after_its_hand_over_is_reported_dropped() {
         // SHOWS-37: navigation that moves mpv on while a load is being handed
         // over waits for the hand-over, then reports the drop, so nothing
@@ -733,7 +737,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires libmpv-2.dll"]
     fn a_held_load_opens_only_when_released_and_navigation_lets_it_go() {
         let player = headless();
         let w = watch(&player);
@@ -765,7 +768,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires libmpv-2.dll"]
     fn a_step_back_at_the_first_entry_keeps_its_load_held() {
         let player = headless();
         let w = watch(&player);
@@ -803,7 +805,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires libmpv-2.dll"]
     fn the_copier_copies_each_held_file_before_mpv_opens_it() {
         use shows_core::copier::{Copier, CopyItem};
 

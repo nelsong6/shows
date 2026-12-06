@@ -57,11 +57,12 @@ cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-deskt
 
 The load hold, its hand-over to the copier and the round's start (contract C1,
 C2, C4, C7) have their own libmpv tests, with no video, audio or window:
-generated tones and WAV files stand in for episodes.
-
-```powershell
-cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-desktop player::tests -- --ignored
-```
+generated tones and WAV files stand in for episodes. They run with the rest of the
+workspace's tests and need `libmpv-2.dll` on PATH: CI's Windows test job and
+`pull-request check` put the release's pinned download there
+(`release/dependencies.json`, through pipeline-templates' `suites/rust/downloads.mjs`),
+and `.\scripts\dev-shows.ps1 test` puts the installed release's there. A bare
+`cargo test` without it fails them, saying so.
 
 The orientation test uses a hidden GPU surface and an isolated white-top/black-bottom image,
 without opening a player window or accessing the library. It requires

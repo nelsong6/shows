@@ -67,7 +67,7 @@ if ($Mode -eq 'desktop' -and (Get-Process -Name shows-desktop -ErrorAction Silen
   if ($LASTEXITCODE -ne 0) { throw 'Could not stop the owned native preview before rebuilding' }
 }
 $previousEnvironment = @{}
-foreach ($variable in @('CARGO_TARGET_DIR','SHOWS_DEV_TARGET','SHOWS_DEV_DESKTOP_EXE','SHOWS_CONTROL_PORT')) { $previousEnvironment[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process') }
+foreach ($variable in @('CARGO_TARGET_DIR','SHOWS_DEV_TARGET','SHOWS_DEV_DESKTOP_EXE','SHOWS_CONTROL_PORT','Path')) { $previousEnvironment[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process') }
 
 try {
 [Environment]::SetEnvironmentVariable('SHOWS_DEV_DESKTOP_EXE', $null, 'Process')
@@ -75,7 +75,14 @@ if ($Mode -in @('desktop','test')) {
   $env:CARGO_TARGET_DIR = $cache
   $arguments = @('--manifest-path', (Join-Path $workspace 'Cargo.toml'), '-j', '4', '--locked')
   $started = [Diagnostics.Stopwatch]::StartNew()
-  if ($Mode -eq 'test') { & cargo.exe test @arguments --workspace; exit $LASTEXITCODE }
+  if ($Mode -eq 'test') {
+    # The player's tests drive a real libmpv, headless: the installed release's, as CI gives
+    # them the release's pinned download (pipeline-templates suites/rust/downloads.mjs).
+    $release = Join-Path $env:ProgramFiles 'at-home\shows\current'
+    if (-not (Test-Path -LiteralPath (Join-Path $release 'libmpv-2.dll'))) { throw "The player's tests use the installed release's libmpv, and $release\libmpv-2.dll is missing" }
+    $env:Path = "$release;$env:Path"
+    & cargo.exe test @arguments --workspace; exit $LASTEXITCODE
+  }
   $package = 'shows-desktop'
   & cargo.exe build @arguments -p $package
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
