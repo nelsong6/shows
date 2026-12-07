@@ -97,8 +97,8 @@ dependencies = [
 
 [[package]]
 name = "buildinfo"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/buildinfo?tag=v0.1.10#04fb3bc66b33279d974158b1a4328b9aac1272d4"
+version = "0.1.13"
+source = "git+https://forgejo.romaine.life/ix/buildinfo?tag=v0.1.15#473b453f536ddd6aebbaef1677e7f2fcb5b148db"
 dependencies = [
  "goos",
  "gopath",
@@ -538,18 +538,19 @@ dependencies = [
 
 [[package]]
 name = "gojson"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/gojson?tag=v0.1.0#def8d9d9c4c131876fff612f879ad99a5e05a18e"
+version = "0.1.4"
+source = "git+https://forgejo.romaine.life/ix/gojson#a33f0ee88885033f262f58afb802794947237ffa"
 dependencies = [
  "base64",
+ "gostrings",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "goos"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/goos?tag=v0.1.8#4ae26578fbf157609209c452b15fd9f12f890dfa"
+version = "0.1.11"
+source = "git+https://forgejo.romaine.life/ix/goos#1bb55efe68606642488889c7f431d91c6b13f1c2"
 dependencies = [
  "gopath",
  "libc",
@@ -558,8 +559,8 @@ dependencies = [
 
 [[package]]
 name = "gopath"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/gopath?tag=v0.1.4#9b85cb307481a43fcb0d4b0823b0a67f7a3a4b08"
+version = "0.1.6"
+source = "git+https://forgejo.romaine.life/ix/gopath#adf59815feded052b31ac92103dd90f212ab4d29"
 dependencies = [
  "gostrings",
  "windows-sys 0.61.2",
@@ -568,12 +569,12 @@ dependencies = [
 [[package]]
 name = "gostrings"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/gostrings?tag=v0.1.4#0cfa9cbfa783b97826a1e70c20c684c9e9447a2b"
+source = "git+https://forgejo.romaine.life/ix/gostrings#42c2b1adab4d016384f58701d4b113cba3d9148a"
 
 [[package]]
 name = "gotime"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/gotime?tag=v0.1.5#3a370f54bb0d888311bc33254c73b3c3d6940047"
+version = "0.1.8"
+source = "git+https://forgejo.romaine.life/ix/gotime#b1c7896175d71eab720174fd8796974269785d68"
 dependencies = [
  "gojson",
  "serde",
@@ -871,8 +872,8 @@ checksum = "616ec5685824bcc94416c6d4a7a446eea774a31efd7062c8480ba6fd06d7a6e5"
 
 [[package]]
 name = "logline"
-version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/logline?tag=v0.1.9#7552da7665ee83603f8f3bfc51befdd7fd646140"
+version = "0.1.11"
+source = "git+https://forgejo.romaine.life/ix/logline?tag=v0.1.13#a75347e91ca2d84c3e798c99172f4a26535429c2"
 dependencies = [
  "chrono",
  "gostrings",
@@ -1836,7 +1837,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 [[package]]
 name = "uniseg"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ix/uniseg?tag=v0.1.0#f75efd53be784e2ceff17bec67dc5d8961bdff97"
+source = "git+https://forgejo.romaine.life/ix/uniseg#9924adeb1151aa184eb520d00d08e742c0eb6516"
 
 [[package]]
 name = "untrusted"
@@ -2164,7 +2165,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
