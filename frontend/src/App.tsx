@@ -1785,75 +1785,77 @@ function ShowOverview({
 
   return (
     <div className="section">
-      <h3>
-        overview - {show.name}
-        <button className="gb" style={{ marginLeft: 12 }} onClick={onClose} title="Back (Escape)">
-          back
-        </button>
-        <button className="gb" style={{ marginLeft: 8 }} onClick={onPlay}>
-          play show
-        </button>
-        <button
-          className="gb"
-          style={{ marginLeft: 8 }}
-          onClick={onMarkWatched}
-          disabled={!!show.removed_at}
+      <div className="show-overview-head">
+        <h3>
+          overview - {show.name}
+          <button className="gb" style={{ marginLeft: 12 }} onClick={onClose} title="Back (Escape)">
+            back
+          </button>
+          <button className="gb" style={{ marginLeft: 8 }} onClick={onPlay}>
+            play show
+          </button>
+          <button
+            className="gb"
+            style={{ marginLeft: 8 }}
+            onClick={onMarkWatched}
+            disabled={!!show.removed_at}
+          >
+            mark watched
+          </button>
+          <button
+            className="gb"
+            style={{ marginLeft: 8 }}
+            onClick={onMarkUnwatched}
+            disabled={!show.removed_at}
+          >
+            mark unwatched
+          </button>
+          <button className="gb" style={{ marginLeft: 8 }} onClick={onRescan}>
+            rescan
+          </button>
+          <button className="gb danger" style={{ marginLeft: 8 }} onClick={onRemove}>
+            remove show
+          </button>
+        </h3>
+        <div className="meta" style={{ margin: '0 0 12px' }}>
+          {shortPath(show.root_path)}
+        </div>
+        <form
+          className="move-playlist"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (target && target !== show.playlist) onMove(target);
+          }}
         >
-          mark watched
-        </button>
-        <button
-          className="gb"
-          style={{ marginLeft: 8 }}
-          onClick={onMarkUnwatched}
-          disabled={!show.removed_at}
-        >
-          mark unwatched
-        </button>
-        <button className="gb" style={{ marginLeft: 8 }} onClick={onRescan}>
-          rescan
-        </button>
-        <button className="gb danger" style={{ marginLeft: 8 }} onClick={onRemove}>
-          remove show
-        </button>
-      </h3>
-      <div className="meta" style={{ margin: '0 0 12px' }}>
-        {shortPath(show.root_path)}
-      </div>
-      <form
-        className="move-playlist"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (target && target !== show.playlist) onMove(target);
-        }}
-      >
-        <span className="meta">playlist: {show.playlist}</span>
-        <input
-          placeholder="move to playlist"
-          list="known-playlists"
-          value={moveTo}
-          onChange={(e) => setMoveTo(e.target.value)}
-        />
-        <datalist id="known-playlists">
-          {playlists.filter((p) => p !== show.playlist).map((p) => <option key={p} value={p} />)}
-        </datalist>
-        <button className="gb" type="submit" disabled={!target || target === show.playlist}>
-          move
-        </button>
-      </form>
+          <span className="meta">playlist: {show.playlist}</span>
+          <input
+            placeholder="move to playlist"
+            list="known-playlists"
+            value={moveTo}
+            onChange={(e) => setMoveTo(e.target.value)}
+          />
+          <datalist id="known-playlists">
+            {playlists.filter((p) => p !== show.playlist).map((p) => <option key={p} value={p} />)}
+          </datalist>
+          <button className="gb" type="submit" disabled={!target || target === show.playlist}>
+            move
+          </button>
+        </form>
 
-      <div style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
-        <button className="gb" style={{ opacity: view === 'all' ? 1 : 0.5 }} onClick={() => setView('all')}>
-          all episodes ({details.all_episodes.length})
-        </button>
-        <button className="gb" style={{ opacity: view === 'previous' ? 1 : 0.5 }} onClick={() => setView('previous')}>
-          previous episodes ({details.previous_episodes.length})
-        </button>
-        <button className="gb" style={{ opacity: view === 'upcoming' ? 1 : 0.5 }} onClick={() => setView('upcoming')}>
-          upcoming episodes ({details.upcoming_episodes.length})
-        </button>
-        <button className="gb" style={{ opacity: view === 'history' ? 1 : 0.5 }} onClick={() => setView('history')}>
-          history ({details.history.length})
-        </button>
+        <div style={{ display: 'flex', gap: '8px' }}>
+          <button className="gb" style={{ opacity: view === 'all' ? 1 : 0.5 }} onClick={() => setView('all')}>
+            all episodes ({details.all_episodes.length})
+          </button>
+          <button className="gb" style={{ opacity: view === 'previous' ? 1 : 0.5 }} onClick={() => setView('previous')}>
+            previous episodes ({details.previous_episodes.length})
+          </button>
+          <button className="gb" style={{ opacity: view === 'upcoming' ? 1 : 0.5 }} onClick={() => setView('upcoming')}>
+            upcoming episodes ({details.upcoming_episodes.length})
+          </button>
+          <button className="gb" style={{ opacity: view === 'history' ? 1 : 0.5 }} onClick={() => setView('history')}>
+            history ({details.history.length})
+          </button>
+        </div>
       </div>
 
       {view === 'history' && (

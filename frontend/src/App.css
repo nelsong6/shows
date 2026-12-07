@@ -2140,3 +2140,19 @@ ul.queue li .q-cache {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+
+/* A show's overview keeps its controls (back, actions, playlist, episode views)
+   pinned while its episode table scrolls under them. The negative margins pull the
+   block over .settings-content's padding, so it spans the pane like the KPI bar
+   above it, and top matches the padding because sticky stops at the content edge:
+   it looks the same stuck or not. It is opaque because the pane is translucent
+   over video and the rows must not show through it. */
+.show-overview-head {
+  position: sticky;
+  top: -24px;
+  z-index: 1;
+  margin: -24px -32px 16px;
+  padding: 24px 32px 16px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
