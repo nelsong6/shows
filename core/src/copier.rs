@@ -4,15 +4,12 @@
 //! Playback never waits for a whole round. The player holds each episode's
 //! load until [`Copier::hold`] says its file is on disk, and the copier works
 //! in this order: the episode a load is waiting on, then the window (the
-//! episode playing and the [`WINDOW`] − 1 that will play after it), then a
+//! episode playing and the [`WINDOW`] − 1 after it, in list order), then a
 //! check of every other entry, so the overlay can say which are already here.
 //!
-//! The window follows what will actually play, not the round's list order
-//! (SHOWS-38): it passes over entries already watched or deferred, which
-//! playback passes over too, takes the round's unwatched entries before the
-//! playing one next (the round goes back to them before it ends), and then
-//! carries on into the next round as [`Plan::ahead`] projects it, so a round's
-//! end never waits on a copy.
+//! Near the round's end the window carries on into the next round as
+//! [`Plan::ahead`] projects it, so a round's end never waits on a copy
+//! (SHOWS-38).
 //!
 //! A copy goes on only while its episode is wanted: the one a load waits on,
 //! or in the window when no load waits on another. Playback passing it, a
@@ -49,15 +46,11 @@ pub struct CopyItem {
     pub local: PathBuf,
 }
 
-/// What the copier works from: the loaded round, which of its entries
-/// playback will pass over, the next round's entries as far as they can be
-/// told now, and where playback starts.
+/// What the copier works from: the loaded round, the next round's entries as
+/// far as they can be told now, and where playback starts.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub round: Vec<CopyItem>,
-    /// Per round entry: already watched or deferred, so forward playback
-    /// passes over it. Missing entries count as not passed.
-    pub passed: Vec<bool>,
     /// The next round, projected from the library with every entry of this
     /// round counted watched. Only ever a copy target: a projection that turns
     /// out wrong (a defer, a show added) costs a copy, nothing else.
@@ -129,8 +122,6 @@ struct State {
     round: Vec<CopyItem>,
     /// How many of `round` are the loaded round's; only those are loaded.
     round_len: usize,
-    /// Per loaded round entry: forward playback passes over it.
-    passed: Vec<bool>,
     states: Vec<FileState>,
     pos: usize,
     held: Option<Held>,
@@ -182,7 +173,6 @@ impl Copier {
                 generation: 0,
                 round: Vec::new(),
                 round_len: 0,
-                passed: Vec::new(),
                 states: Vec::new(),
                 pos: 0,
                 held: None,
@@ -216,10 +206,7 @@ impl Copier {
         {
             let mut s = self.state.lock().unwrap();
             s.generation += 1;
-            let round_len = plan.round.len();
-            s.round_len = round_len;
-            s.passed = plan.passed;
-            s.passed.resize(round_len, false);
+            s.round_len = plan.round.len();
             s.round = plan.round;
             s.round.extend(plan.ahead);
             s.states = vec![FileState::Unknown; s.round.len()];
@@ -229,20 +216,6 @@ impl Copier {
         }
         self.cv.notify_all();
         self.report();
-    }
-
-    /// Which loaded round entries forward playback now passes over: a mark
-    /// landed, or another computer's did. The window moves to match.
-    pub fn set_passed(&self, mut passed: Vec<bool>) {
-        {
-            let mut s = self.state.lock().unwrap();
-            passed.resize(s.round_len, false);
-            if s.passed == passed {
-                return;
-            }
-            s.passed = passed;
-        }
-        self.cv.notify_all();
     }
 
     /// The player is about to load round entry `index`, the file at `path`,
@@ -538,27 +511,11 @@ fn next_task(s: &State, now: Instant) -> Option<(usize, bool)> {
         .map(|i| (i, false))
 }
 
-/// The entries kept copied, in the order they will play: the playing one,
-/// then the loaded round's entries after it, then its entries before it (the
-/// round returns to those before it ends), then the next round's; passing
-/// over entries playback passes over, up to [`WINDOW`] in all.
-fn window(s: &State) -> Vec<usize> {
-    let mut out = Vec::with_capacity(WINDOW);
-    if s.pos < s.round_len {
-        out.push(s.pos);
-    }
-    let after = s.pos.saturating_add(1).min(s.round_len)..s.round_len;
-    let before = 0..s.pos.min(s.round_len);
-    let next_round = s.round_len..s.round.len();
-    let plays = |i: &usize| *i >= s.round_len || !s.passed[*i];
-    out.extend(
-        after
-            .chain(before)
-            .chain(next_round)
-            .filter(plays)
-            .take(WINDOW - out.len()),
-    );
-    out
+/// The entries kept copied: the playing one and the [`WINDOW`] − 1 after it
+/// in list order, carrying on into the next round's.
+fn window(s: &State) -> std::ops::Range<usize> {
+    let start = s.pos.min(s.round.len());
+    start..(start + WINDOW).min(s.round.len())
 }
 
 /// Whether entry `index` of round `generation` is still worth copying: the
@@ -574,8 +531,11 @@ fn wanted(s: &State, generation: u64, index: usize) -> Result<(), &'static str> 
         Some(_) => return Err("a load is waiting on another episode"),
         None => {}
     }
+    if index < s.pos {
+        return Err("playback passed it");
+    }
     if !window(s).contains(&index) {
-        return Err("playback moved, and it is no longer among the next to play");
+        return Err("playback moved back, out of the window's reach");
     }
     Ok(())
 }
@@ -918,8 +878,6 @@ mod tests {
         let (a, b) = (round[0].local.clone(), round[1].local.clone());
         rig.copier.set_round(plan(round, 0));
         assert!(!rig.copier.hold(0, &a.to_string_lossy(), 1));
-        // The skip that moved on marked e0 watched first.
-        rig.copier.set_passed(vec![true, false]);
         assert!(!rig.copier.hold(1, &b.to_string_lossy(), 2));
         rig.copier.spawn();
 
@@ -1006,9 +964,7 @@ mod tests {
         rig.copier.spawn();
 
         assert_eq!(copying.recv().unwrap(), "e0");
-        // The viewer skips to e1 while e0 copies: the skip marks e0 watched,
-        // then e1 loads.
-        rig.copier.set_passed(vec![true, false, false]);
+        // The viewer skips to e1 while e0 copies.
         assert!(!rig.copier.hold(1, &locals[1].to_string_lossy(), 2));
         go.send(()).unwrap();
 
@@ -1057,8 +1013,8 @@ mod tests {
     }
 
     /// The window of a copier holding `round` entries plus `ahead` next-round
-    /// ones, at `pos`, with the entries in `passed` passed over.
-    fn window_of(round: usize, ahead: usize, passed: &[usize], pos: usize) -> Vec<usize> {
+    /// ones, at `pos`.
+    fn window_of(round: usize, ahead: usize, pos: usize) -> Vec<usize> {
         let item = |i: usize| CopyItem {
             episode_id: format!("e{i}"),
             show_name: String::new(),
@@ -1068,60 +1024,20 @@ mod tests {
         let copier = Copier::new(Box::new(|_| {}));
         copier.set_round(Plan {
             round: (0..round).map(item).collect(),
-            passed: (0..round).map(|i| passed.contains(&i)).collect(),
             ahead: (round..round + ahead).map(item).collect(),
             pos,
         });
-        window(&copier.state.lock().unwrap())
-    }
-
-    #[test]
-    fn the_window_passes_over_entries_playback_passes_over() {
-        // SHOWS-38: Boys, entry 5 of 21, playing; everything else watched.
-        // The window is Boys and the next round's first four, not Battlestar
-        // and the other watched entries after it.
-        let watched: Vec<usize> = (0..21).filter(|&i| i != 5).collect();
-        assert_eq!(window_of(21, 21, &watched, 5), vec![5, 21, 22, 23, 24]);
-    }
-
-    #[test]
-    fn the_window_returns_to_unwatched_entries_before_the_playing_one() {
-        // The round goes back to them before it ends, ahead of the next round.
-        assert_eq!(window_of(6, 6, &[0, 2, 4], 3), vec![3, 5, 1, 6, 7]);
+        window(&copier.state.lock().unwrap()).collect()
     }
 
     #[test]
     fn the_window_carries_on_into_the_next_round() {
-        assert_eq!(window_of(4, 6, &[], 2), vec![2, 3, 0, 1, 4]);
-        assert_eq!(window_of(4, 6, &[0, 1], 3), vec![3, 2, 4, 5, 6]);
+        // SHOWS-38: near a round's end the next round's first episodes are
+        // copied, so the round's end never waits on a copy.
+        assert_eq!(window_of(21, 21, 19), vec![19, 20, 21, 22, 23]);
+        assert_eq!(window_of(21, 21, 3), vec![3, 4, 5, 6, 7]);
         // With no next round to project, the window is what is left.
-        assert_eq!(window_of(4, 0, &[0, 1], 3), vec![3, 2]);
-    }
-
-    #[test]
-    fn marks_landing_move_the_window_on() {
-        let rig = Rig::new();
-        let round = rig.round(WINDOW + 2, 10);
-        let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
-        rig.copier.set_round(plan(round, 0));
-        rig.copier.spawn();
-        rig.wait_until("the first window and the check", || {
-            let s = rig.copier.state.lock().unwrap();
-            !s.states
-                .iter()
-                .any(|st| matches!(st, FileState::Unknown | FileState::Copying))
-        });
-        assert!(!locals[WINDOW].exists());
-
-        // Another computer watched e1 and e2: the window reaches two further.
-        let mut passed = vec![false; WINDOW + 2];
-        passed[1] = true;
-        passed[2] = true;
-        rig.copier.set_passed(passed);
-        rig.wait_until("the window two further", || {
-            locals[WINDOW].exists() && locals[WINDOW + 1].exists()
-        });
-        rig.copier.stop();
+        assert_eq!(window_of(4, 0, 2), vec![2, 3]);
     }
 
     #[test]
@@ -1132,7 +1048,6 @@ mod tests {
         let ahead_locals: Vec<_> = ahead.iter().map(|i| i.local.clone()).collect();
         rig.copier.set_round(Plan {
             round,
-            passed: vec![],
             ahead,
             pos: 0,
         });

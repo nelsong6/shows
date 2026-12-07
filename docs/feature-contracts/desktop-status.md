@@ -83,9 +83,9 @@ sent again whenever one changes:
 Each problem contains `episode_id`, `show_name`, `source_path`, `local_path`,
 and `reason`.
 
-Only the episode playing and the next four that will play are copied (see "The
-watching cache" in [round-and-advance.md](round-and-advance.md)), which can
-reach into the next round, so `cached` counts the window and whatever earlier
+Only the episode playing and the four after it are copied (see "The watching
+cache" in [round-and-advance.md](round-and-advance.md)), which near a round's
+end reaches into the next round, so `cached` counts the window and whatever earlier
 copies are still in the cache, not the round. The counts are the loaded
 round's alone; `ready` also lists the projected next round's episodes already
 here.
