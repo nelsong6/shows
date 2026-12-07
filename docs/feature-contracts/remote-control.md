@@ -1,13 +1,13 @@
 # Desktop remote-control boundary
 
-The independent [shows-remote client](https://forgejo.romaine.life/ordos/shows-remote)
+The independent [shows-remote client](https://forgejo.romaine.life/ix/shows-remote)
 control an already running desktop. The desktop remains the sole owner of
 playback, the authoritative NAS database, round transitions and GPU captures.
 Client UI, transport, packaging and installation belong to the remote repository.
 
 ## Protocol ownership
 
-- The `shows-control` crate ([ordos/shows-control](https://forgejo.romaine.life/ordos/shows-control),
+- The `shows-control` crate ([ordos/shows-control](https://forgejo.romaine.life/ix/shows-control),
   a library of ordos) defines protocol 1, typed commands, bounded messages, SSE parsing,
   identity validation and preview encoding. The desktop pins its release tag and serves
   it; the remote takes it inside ordos; release versions do not have to match.

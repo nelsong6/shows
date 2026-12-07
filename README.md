@@ -1,8 +1,8 @@
 # shows
 
-> Outside [ordos](https://forgejo.romaine.life/ordos/ordos): the player is its own app. The
+> Outside [ordos](https://forgejo.romaine.life/ix/ix): the player is its own app. The
 > control protocol it serves, which ordos's shows-remote speaks, is a library of ordos,
-> [ordos/shows-control](https://forgejo.romaine.life/ordos/shows-control), pinned here by tag.
+> [ordos/shows-control](https://forgejo.romaine.life/ix/shows-control), pinned here by tag.
 
 A Windows TV-show player that selects one episode from each active show, orders the round deterministically, advances watched episodes, and repeats.
 

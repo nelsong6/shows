@@ -32,7 +32,7 @@ declares, and the player's own `update` command moves the PC onto it.
   `shows-desktop mark-watched` in any shell.
 - **I4. Independent terminal client.** The desktop release ships only
   `shows-desktop.exe` and `libmpv-2.dll`. The remote is built, signed and installed
-  from [its own repository](https://forgejo.romaine.life/ordos/shows-remote);
+  from [its own repository](https://forgejo.romaine.life/ix/shows-remote);
   it and the player interoperate through protocol 1 despite independent release
   versions.
 

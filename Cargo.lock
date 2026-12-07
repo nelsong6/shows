@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "buildinfo"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/buildinfo?tag=v0.1.10#04fb3bc66b33279d974158b1a4328b9aac1272d4"
+source = "git+https://forgejo.romaine.life/ix/buildinfo?tag=v0.1.10#04fb3bc66b33279d974158b1a4328b9aac1272d4"
 dependencies = [
  "goos",
  "gopath",
@@ -539,7 +539,7 @@ dependencies = [
 [[package]]
 name = "gojson"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gojson?tag=v0.1.0#def8d9d9c4c131876fff612f879ad99a5e05a18e"
+source = "git+https://forgejo.romaine.life/ix/gojson?tag=v0.1.0#def8d9d9c4c131876fff612f879ad99a5e05a18e"
 dependencies = [
  "base64",
  "serde",
@@ -549,7 +549,7 @@ dependencies = [
 [[package]]
 name = "goos"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/goos?tag=v0.1.8#4ae26578fbf157609209c452b15fd9f12f890dfa"
+source = "git+https://forgejo.romaine.life/ix/goos?tag=v0.1.8#4ae26578fbf157609209c452b15fd9f12f890dfa"
 dependencies = [
  "gopath",
  "libc",
@@ -559,7 +559,7 @@ dependencies = [
 [[package]]
 name = "gopath"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gopath?tag=v0.1.4#9b85cb307481a43fcb0d4b0823b0a67f7a3a4b08"
+source = "git+https://forgejo.romaine.life/ix/gopath?tag=v0.1.4#9b85cb307481a43fcb0d4b0823b0a67f7a3a4b08"
 dependencies = [
  "gostrings",
  "windows-sys 0.61.2",
@@ -568,12 +568,12 @@ dependencies = [
 [[package]]
 name = "gostrings"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gostrings?tag=v0.1.4#0cfa9cbfa783b97826a1e70c20c684c9e9447a2b"
+source = "git+https://forgejo.romaine.life/ix/gostrings?tag=v0.1.4#0cfa9cbfa783b97826a1e70c20c684c9e9447a2b"
 
 [[package]]
 name = "gotime"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/gotime?tag=v0.1.5#3a370f54bb0d888311bc33254c73b3c3d6940047"
+source = "git+https://forgejo.romaine.life/ix/gotime?tag=v0.1.5#3a370f54bb0d888311bc33254c73b3c3d6940047"
 dependencies = [
  "gojson",
  "serde",
@@ -872,7 +872,7 @@ checksum = "616ec5685824bcc94416c6d4a7a446eea774a31efd7062c8480ba6fd06d7a6e5"
 [[package]]
 name = "logline"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/logline?tag=v0.1.9#7552da7665ee83603f8f3bfc51befdd7fd646140"
+source = "git+https://forgejo.romaine.life/ix/logline?tag=v0.1.9#7552da7665ee83603f8f3bfc51befdd7fd646140"
 dependencies = [
  "chrono",
  "gostrings",
@@ -1558,7 +1558,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "shows-control"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/shows-control?tag=v0.1.0#2607406819509f334b1b12f6d69ae4b0f9bad8b0"
+source = "git+https://forgejo.romaine.life/ix/shows-control?tag=v0.1.0#2607406819509f334b1b12f6d69ae4b0f9bad8b0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1836,7 +1836,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 [[package]]
 name = "uniseg"
 version = "0.1.0"
-source = "git+https://forgejo.romaine.life/ordos/uniseg?tag=v0.1.0#f75efd53be784e2ceff17bec67dc5d8961bdff97"
+source = "git+https://forgejo.romaine.life/ix/uniseg?tag=v0.1.0#f75efd53be784e2ceff17bec67dc5d8961bdff97"
 
 [[package]]
 name = "untrusted"
