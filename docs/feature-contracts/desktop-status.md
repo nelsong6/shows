@@ -22,6 +22,7 @@ This contract is intentionally frontend-facing. Any field used by
   the remote offer. Re-read when the database revision moves.
 - `round`: array of current round entries. Empty when no round is active.
 - `round_pos`: zero-based index into `round`. Valid when `phase == "playing"` and `round` is non-empty.
+- `round_watched`: the episode IDs of `round`'s watched episodes, kept current as marks land here or on another computer. The queue ticks an entry from this alone: a round can go back to an unwatched entry with watched ones after it, so a place above `round_pos` says nothing about being watched (SHOWS-38).
 - `round_id`: monotonically increasing desktop-local round identity, or `null` when no round is active.
 - `window_maximized`, `window_fullscreen`, `window_on_top`: current shell state.
   `window_on_top` means the window floats above others (topmost Z-order); chrome
@@ -82,9 +83,12 @@ sent again whenever one changes:
 Each problem contains `episode_id`, `show_name`, `source_path`, `local_path`,
 and `reason`.
 
-Only the episode playing and the four after it are copied (see "The watching
-cache" in [round-and-advance.md](round-and-advance.md)), so `cached` counts
-the window and whatever earlier copies are still in the cache, not the round.
+Only the episode playing and the next four that will play are copied (see "The
+watching cache" in [round-and-advance.md](round-and-advance.md)), which can
+reach into the next round, so `cached` counts the window and whatever earlier
+copies are still in the cache, not the round. The counts are the loaded
+round's alone; `ready` also lists the projected next round's episodes already
+here.
 
 ## File Copy
 

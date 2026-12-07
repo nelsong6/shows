@@ -293,6 +293,13 @@ impl StatusPatch {
         StatusPatch { fields }
     }
 
+    /// The loaded round's watched episodes, by ID: what the queue ticks.
+    pub fn round_watched(episode_ids: &[String]) -> StatusPatch {
+        let mut fields = serde_json::Map::new();
+        fields.insert("round_watched".into(), json!(episode_ids));
+        StatusPatch { fields }
+    }
+
     pub fn window_state(maximized: bool, fullscreen: bool, on_top: bool) -> StatusPatch {
         let mut fields = serde_json::Map::new();
         fields.insert("window_maximized".into(), json!(maximized));

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use shows_core::runner::{PlayerOps, PlayerShutdown, RoundEndTracker, StopFlag};
+use shows_core::runner::{LoadDecision, PlayerOps, PlayerShutdown, RoundEndTracker, StopFlag};
 
 use crate::mpv::{
     Handle, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE,
@@ -31,7 +31,7 @@ type Cb = Box<dyn Fn() + Send + Sync>;
 type PosCb = Box<dyn Fn(usize) + Send + Sync>;
 type TimeCb = Box<dyn Fn(Option<f64>) + Send + Sync>;
 /// A load's entry, path and number; true when it may open now.
-type LoadCb = Box<dyn Fn(usize, String, u64) -> bool + Send + Sync>;
+type LoadCb = Box<dyn Fn(usize, String, u64) -> LoadDecision + Send + Sync>;
 /// The number of a held load the player dropped.
 type DroppedCb = Box<dyn Fn(u64) + Send + Sync>;
 
@@ -156,10 +156,12 @@ impl Player {
         *self.on_pos.lock().unwrap() = Some(f);
     }
     /// Called as mpv is about to open a file, with its playlist entry, its
-    /// path and the number of the held load. True lets it open at once;
-    /// otherwise it waits until [`Player::release_load`] gets that number, or
-    /// is dropped when playback moves on. Without a callback every load goes
-    /// ahead at once. It runs inside the load's hand-over, which navigation
+    /// path and the number of the held load. [`LoadDecision::Open`] lets it
+    /// open at once; [`LoadDecision::Hold`] waits until
+    /// [`Player::release_load`] gets that number, or until playback moves on
+    /// and drops it; [`LoadDecision::MoveTo`] and [`LoadDecision::EndRound`]
+    /// drop it for another entry or for the round's end. Without a callback
+    /// every load goes ahead at once. It runs inside the load's hand-over, which navigation
     /// waits on: it must be quick and call nothing that reaches the player.
     pub fn set_on_load(&self, f: LoadCb) {
         *self.on_load.lock().unwrap() = Some(f);
@@ -221,7 +223,7 @@ impl Player {
         // The whole hand-over under one lock: navigation that moves mpv on
         // either does so before the check below, and the load is dropped
         // here untold, or after `on_load` has it, and its drop is told.
-        let open_now = {
+        let decision = {
             let mut held = self.held_load.lock().unwrap();
             *held = Some(this);
             if self.drop_if_moved(&mut held) {
@@ -235,11 +237,36 @@ impl Player {
             let cb = self.on_load.lock().unwrap();
             match (pos, path, cb.as_ref()) {
                 (Some(pos), Some(path), Some(cb)) => cb(pos, path, load),
-                _ => true,
+                _ => LoadDecision::Open,
             }
         };
-        if open_now {
-            self.release_load(load);
+        match decision {
+            LoadDecision::Open => self.release_load(load),
+            LoadDecision::Hold => {}
+            // Moving mpv on drops the held load, as any navigation does.
+            LoadDecision::MoveTo(entry) => self.set_playlist_pos(entry),
+            LoadDecision::EndRound => {
+                // Stopping empties the playlist: playlist-pos goes to -1,
+                // which is the round's end (RoundEndTracker).
+                self.handle.command(&["stop"]);
+                self.drop_held(load);
+            }
+        }
+    }
+
+    /// Drop the held load numbered `load`, if it is still the one held.
+    fn drop_held(&self, load: u64) {
+        let mut held = self.held_load.lock().unwrap();
+        let Some(h) = *held else {
+            return;
+        };
+        if h.load != load {
+            return;
+        }
+        *held = None;
+        self.handle.hook_continue(h.hook);
+        if let Some(cb) = self.on_load_dropped.lock().unwrap().as_ref() {
+            cb(h.load);
         }
     }
 
@@ -637,7 +664,7 @@ mod tests {
         let loads_tx = Mutex::new(loads_tx);
         player.set_on_load(Box::new(move |pos, path, load| {
             loads_tx.lock().unwrap().send((pos, path, load)).unwrap();
-            false
+            LoadDecision::Hold
         }));
         let (dropped_tx, dropped) = mpsc::channel();
         let dropped_tx = Mutex::new(dropped_tx);
@@ -691,6 +718,66 @@ mod tests {
         );
     }
 
+    /// A tone `seconds` long, to play out within a test.
+    fn short_tone(hz: u32, seconds: f64) -> String {
+        format!("av://lavfi:sine=frequency={hz}:duration={seconds}")
+    }
+
+    /// A player whose loads go by `decide`, reporting each entry that opens.
+    fn deciding(
+        decide: impl Fn(usize) -> LoadDecision + Send + Sync + 'static,
+    ) -> (Arc<Player>, mpsc::Receiver<usize>) {
+        let player = headless();
+        player.set_on_load(Box::new(move |pos, _path, _load| decide(pos)));
+        let (opened_tx, opened) = mpsc::channel();
+        let opened_tx = Mutex::new(opened_tx);
+        player.set_on_file_loaded(Box::new(move |pos| {
+            opened_tx.lock().unwrap().send(pos).unwrap();
+        }));
+        (player, opened)
+    }
+
+    #[test]
+    fn a_load_moved_on_opens_the_entry_it_moved_to() {
+        // SHOWS-38: entry 1 is already watched, so playing on from entry 0
+        // goes to entry 2 without opening it.
+        let (player, opened) = deciding(|pos| match pos {
+            1 => LoadDecision::MoveTo(2),
+            _ => LoadDecision::Open,
+        });
+        let round = [short_tone(440, 0.5), tone(550), tone(660)];
+        let paths: Vec<&str> = round.iter().map(String::as_str).collect();
+
+        player.load_round(&paths, 0);
+        assert_eq!(opened.recv_timeout(WAIT), Ok(0));
+        assert_eq!(opened.recv_timeout(WAIT), Ok(2));
+    }
+
+    #[test]
+    fn a_load_that_ends_the_round_ends_it() {
+        // SHOWS-38: nothing after entry 0 is left to play.
+        let (player, opened) = deciding(|pos| match pos {
+            0 => LoadDecision::Open,
+            _ => LoadDecision::EndRound,
+        });
+        let round = [short_tone(440, 0.5), tone(550)];
+        let paths: Vec<&str> = round.iter().map(String::as_str).collect();
+        let ended = || player.shared.lock().unwrap().round.ended_count();
+        let before = ended();
+
+        player.load_round(&paths, 0);
+        assert_eq!(opened.recv_timeout(WAIT), Ok(0));
+        let deadline = std::time::Instant::now() + WAIT;
+        while ended() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the round never ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(opened.try_recv().is_err(), "entry 1 never opened");
+    }
+
     #[test]
     fn a_load_dropped_after_its_hand_over_is_reported_dropped() {
         // SHOWS-37: navigation that moves mpv on while a load is being handed
@@ -703,7 +790,7 @@ mod tests {
         player.set_on_load(Box::new(move |_pos, _path, load| {
             in_hand_over.lock().unwrap().send(load).unwrap();
             finish_rx.lock().unwrap().recv().unwrap();
-            false
+            LoadDecision::Hold
         }));
         let (dropped_tx, dropped) = mpsc::channel();
         let dropped_tx = Mutex::new(dropped_tx);
@@ -806,7 +893,7 @@ mod tests {
 
     #[test]
     fn the_copier_copies_each_held_file_before_mpv_opens_it() {
-        use shows_core::copier::{Copier, CopyItem};
+        use shows_core::copier::{Copier, CopyItem, Plan};
 
         let dir = tempfile::tempdir().unwrap();
         let nas = dir.path().join("nas");
@@ -833,7 +920,11 @@ mod tests {
         let copier = Copier::new(Box::new(move |load| releaser.release_load(load)));
         let holder = copier.clone();
         player.set_on_load(Box::new(move |pos, path, load| {
-            holder.hold(pos, &path, load)
+            if holder.hold(pos, &path, load) {
+                LoadDecision::Open
+            } else {
+                LoadDecision::Hold
+            }
         }));
         let dropper = copier.clone();
         player.set_on_load_dropped(Box::new(move |load| dropper.abandon(load)));
@@ -842,7 +933,11 @@ mod tests {
         player.set_on_file_loaded(Box::new(move |pos| {
             opened_tx.lock().unwrap().send(pos).unwrap();
         }));
-        copier.set_round(round, 0);
+        copier.set_round(Plan {
+            round,
+            pos: 0,
+            ..Plan::default()
+        });
         copier.spawn();
 
         player.load_round(&[locals[0].as_str(), locals[1].as_str()], 0);

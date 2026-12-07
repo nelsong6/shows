@@ -918,6 +918,7 @@ function App() {
           <Queue
             round={round}
             pos={pos}
+            watched={status.round_watched}
             fileSync={status.file_sync}
             fileCopy={status.file_copy}
             onSelectShow={setSelected}
@@ -1710,18 +1711,23 @@ function BottomControlBar({
 function Queue({
   round,
   pos,
+  watched,
   fileSync,
   fileCopy,
   onSelectShow,
 }: {
   round: Status['round'];
   pos: number;
+  watched: Status['round_watched'];
   fileSync: Status['file_sync'];
   fileCopy: Status['file_copy'];
   onSelectShow: (showId: string) => void;
 }) {
   const entries = round ?? [];
   if (entries.length === 0) return null;
+  // A tick is a watched mark, wherever the entry sits: the round can go back
+  // to an unwatched entry with watched ones after it (SHOWS-38).
+  const done = new Set(watched ?? []);
   const ready = fileSync?.ready ? new Set(fileSync.ready) : null;
   const copying = fileCopy?.copying ?? null;
   const cacheLabel = (episodeId: string): string => {
@@ -1736,13 +1742,13 @@ function Queue({
         {entries.map((r, i) => (
           <li
             key={r.episode_id}
-            className={i === pos ? 'now' : i < pos ? 'done' : 'next'}
+            className={i === pos ? 'now' : done.has(r.episode_id) ? 'done' : 'next'}
             onClick={() => onSelectShow(r.show_id)}
           >
-            <span className="q-mark">{i < pos ? '✓' : ''}</span>
+            <span className="q-mark">{done.has(r.episode_id) ? '✓' : ''}</span>
             <span className="q-show">{r.show_name}</span>
             <span className="q-ep">{shortPath(r.absolute_path)}</span>
-            {i >= pos && <span className="q-cache">{cacheLabel(r.episode_id)}</span>}
+            {!done.has(r.episode_id) && <span className="q-cache">{cacheLabel(r.episode_id)}</span>}
           </li>
         ))}
       </ul>

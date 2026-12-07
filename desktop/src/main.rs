@@ -268,7 +268,8 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Runner pushes phase/round/advance into the control server's status.
     let stop = StopFlag::new();
     let cb = {
-        let (s_round, s_adv, s_drn, s_err, s_file_sync, s_status, s_playlist) = (
+        let (s_round, s_adv, s_drn, s_err, s_file_sync, s_status, s_playlist, s_watched) = (
+            server.clone(),
             server.clone(),
             server.clone(),
             server.clone(),
@@ -372,6 +373,9 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             on_database: Some(Box::new(move || on_database(None))),
             on_playlist: Some(Box::new(move |name| {
                 s_playlist.push_status(StatusPatch::playlist(name));
+            })),
+            on_watched: Some(Box::new(move |watched| {
+                s_watched.push_status(StatusPatch::round_watched(watched));
             })),
         }
     };

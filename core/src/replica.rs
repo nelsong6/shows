@@ -430,6 +430,24 @@ impl Replica {
         self.with_conn(|conn| load_show(conn, show_id))
     }
 
+    /// Which of `episode_ids` are watched.
+    pub fn watched_among(
+        &self,
+        episode_ids: &[String],
+    ) -> DbResult<std::collections::HashSet<String>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT 1 FROM episodes WHERE id=?1 AND watched_at IS NOT NULL")?;
+            let mut watched = std::collections::HashSet::new();
+            for id in episode_ids {
+                if stmt.exists(params![id])? {
+                    watched.insert(id.clone());
+                }
+            }
+            Ok(watched)
+        })
+    }
+
     pub fn resume_pos(&self, episode_id: &str) -> DbResult<Option<f64>> {
         self.with_conn(|conn| {
             Ok(conn

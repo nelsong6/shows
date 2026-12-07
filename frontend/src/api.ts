@@ -110,6 +110,9 @@ export type Status = {
   round?: RoundEntry[];
   // Index into `round` of the entry currently playing (mpv playlist-pos).
   round_pos?: number;
+  // The round's watched episodes, by episode_id. A tick in the queue means
+  // this, never a place above the playing entry (SHOWS-38).
+  round_watched?: string[];
   round_id?: number | null;
   last_advance?: AdvanceResult;
   playback?: Playback;

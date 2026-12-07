@@ -79,6 +79,12 @@ impl<T: Pending> PendingList<T> {
         self.count.load(Ordering::SeqCst)
     }
 
+    /// The writes waiting, oldest first.
+    pub fn entries(&self) -> Vec<T> {
+        let _file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        read_entries::<T>(&self.path)
+    }
+
     /// Durably append one write; on `Ok` it survives a crash.
     pub fn add(&self, entry: &T) -> io::Result<()> {
         let _file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
