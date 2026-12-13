@@ -1930,7 +1930,7 @@ function AddShowForm({
   const [previewData, setPreviewData] = useState<string[] | null>(null);
 
   // Detect state
-  const PRESET_FOLDER = "S:\\Group-Nelson";
+  const PRESET_FOLDER = "S:\\Jellyfin\\Shows";
   const [detectedFolders, setDetectedFolders] = useState<string[] | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);

@@ -96,7 +96,7 @@ Map the NAS share as `S:` by hostname:
 New-PSDrive -Name S -PSProvider FileSystem -Root "\\NelsonNAS\files" -Persist
 ```
 
-The library normally expects show roots under `S:\Group-Nelson`. See `docs/new-computer-setup.md` for install, database, and file-cache checks.
+Show roots live in `S:\Jellyfin\Shows\<Title (Year)>`, films in `S:\Jellyfin\Movies`: the one folder Jellyfin reads, so every show on a list is in Jellyfin too. A show that is one season of a series has its root in that series' folder (`Fallout (2024)\Fallout - Season 2`). Downloads in progress are in `S:\Jellyfin\.incomplete`; qBittorrent finishes them into `Shows`, or `Movies` with the `movies` category (nelsong6/torrent). See `docs/new-computer-setup.md` for install, database, and file-cache checks.
 
 ## Build and local testing
 

@@ -12,8 +12,8 @@ A mapping to a literal IP dies if the NAS's address ever moves: `net use`
 reports `S:` as `Unavailable`, and the app refuses to start because it cannot
 open `S:\shows.db`.
 
-The library expects show roots under `S:\Group-Nelson` unless a show row points
-elsewhere.
+Show roots live under `S:\Jellyfin\Shows` (films under `S:\Jellyfin\Movies`),
+the folder Jellyfin reads.
 
 ## Local Paths
 
@@ -44,7 +44,7 @@ local copy. `SHOWS_SHARED_DB` overrides the path for development and tests.
 
 On a healthy round, `file_sync.cached` should match the current round size and
 `missing` / `failed` should be zero after the first copy pass. If the app reports
-missing files, verify the source path under `S:\Group-Nelson` and use the round
+missing files, verify the source path under `S:\Jellyfin` and use the round
 repair controls only for genuinely bad current-round entries.
 
 ## Development setup

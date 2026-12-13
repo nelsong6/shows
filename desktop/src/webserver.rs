@@ -1172,17 +1172,13 @@ impl ControlServer {
                 {
                     let path = entry.path();
                     let path_str = path.to_string_lossy().to_string();
-                    // Check if any existing show has a matching folder name
-                    // This handles the migration from D:\Downloads\Group-Nelson to S:\Group-Nelson
-                    let is_added = existing_shows.iter().any(|s| {
-                        let s_path = std::path::Path::new(&s.root_path);
-                        if let (Some(s_name), Some(p_name)) = (s_path.file_name(), path.file_name())
-                        {
-                            s_name == p_name
-                        } else {
-                            s_path == path.as_path()
-                        }
-                    });
+                    // A folder is added when a show's root is that folder, a
+                    // folder of the same name, or inside it: a show that is
+                    // one season of a series has its root in the series'
+                    // folder (S:\Jellyfin\Shows\Fallout (2024)\Fallout - Season 2).
+                    let is_added = existing_shows
+                        .iter()
+                        .any(|s| folder_holds_show(&path, std::path::Path::new(&s.root_path)));
                     if !is_added {
                         unadded.push(path_str);
                     }
@@ -1651,6 +1647,24 @@ fn is_hidden(path: &Path) -> bool {
     }
 }
 
+/// Whether a library folder already holds the show rooted at `root`: the root
+/// is the folder, has the folder's name (a show added from another drive), or
+/// lies inside it. Show roots are Windows paths, compared without case.
+fn folder_holds_show(folder: &Path, root: &Path) -> bool {
+    if let (Some(a), Some(b)) = (folder.file_name(), root.file_name())
+        && a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    {
+        return true;
+    }
+    let folder = folder
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let root = root.to_string_lossy().to_lowercase();
+    root == folder || root.starts_with(&format!("{folder}\\"))
+}
+
 fn read_directories(path: &str) -> std::io::Result<Vec<Value>> {
     let mut dirs = Vec::new();
     let entries = std::fs::read_dir(path)?;
@@ -1842,6 +1856,26 @@ fn header(name: &str, value: &str) -> Header {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn a_series_folder_holds_the_season_shows_inside_it() {
+        let holds =
+            |folder: &str, root: &str| folder_holds_show(Path::new(folder), Path::new(root));
+        let series = r"S:\Jellyfin\Shows\Fallout (2024)";
+        assert!(holds(
+            series,
+            r"S:\Jellyfin\Shows\Fallout (2024)\Fallout - Season 2"
+        ));
+        assert!(holds(series, r"s:\jellyfin\shows\fallout (2024)"));
+        assert!(!holds(
+            r"S:\Jellyfin\Shows\Fallout",
+            r"S:\Jellyfin\Shows\Fallout (2024)\Fallout - Season 2"
+        ));
+        assert!(!holds(
+            r"S:\Jellyfin\Shows\Silo (2023)",
+            r"S:\Jellyfin\Shows\Severance (2022)"
+        ));
+    }
 
     #[test]
     fn remote_fullscreen_needs_a_window_but_not_a_loaded_episode() {
