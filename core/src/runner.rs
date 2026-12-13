@@ -2266,6 +2266,68 @@ mod tests {
     }
 
     #[test]
+    fn library_changes_during_a_round_wait_for_the_next_round() {
+        // M1: a round in progress stays as it was drawn. A show added, an
+        // episode added and a film dropped into Movies all join the next one.
+        let movies = tempfile::tempdir().unwrap();
+        let mut kept = show("m", "nelson", &["argo"]);
+        kept.root_path = movies.path().to_str().unwrap().to_string();
+        kept.kept_when_finished = true;
+        kept.episodes[0].watched_at = Some("2026-01-01T00:00:00Z".into());
+        let r = replica(&[
+            show("s1", "nelson", &["a", "b"]),
+            show("s2", "nelson", &["c"]),
+            kept,
+        ]);
+        let run = runner(
+            r.clone(),
+            Arc::new(FakePlayer::default()),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        let (_, drawn, _) = run.next_round_from_db().unwrap();
+        let ids = |round: &[RoundEntry]| -> Vec<String> {
+            round.iter().map(|e| e.episode_id.clone()).collect()
+        };
+        assert_eq!(drawn.len(), 2);
+        run.inner.lock().unwrap().round = Some(drawn.clone());
+        run.on_file_loaded(0);
+
+        r.create_show("nelson", "New", "D:\\New", &["n1.mkv".into()])
+            .unwrap();
+        r.take_in_new_files("s2", &["c.mkv".into(), "d.mkv".into()])
+            .unwrap();
+        std::fs::write(movies.path().join("Casino.mkv"), b"").unwrap();
+
+        let (_, resumed, pos) = run.next_round_from_db().unwrap();
+        assert_eq!(
+            ids(&resumed),
+            ids(&drawn),
+            "the round in progress is unchanged"
+        );
+        assert_eq!(pos, 0);
+        assert_eq!(
+            r.show("m").unwrap().unwrap().episodes.len(),
+            1,
+            "Movies takes in its new film only when a round is drawn"
+        );
+
+        run.on_natural_end();
+        play_sim(&run, 1);
+        let (_, next, _) = run.next_round_from_db().unwrap();
+        let shows: HashSet<String> = next.iter().map(|e| e.show_name.clone()).collect();
+        assert_eq!(
+            shows,
+            ["s1", "s2", "m", "New"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            "everything added waited for this round"
+        );
+    }
+
+    #[test]
     fn a_kept_show_stays_when_drained_and_takes_in_a_new_film_next_round() {
         // SHOWS-41: Movies sits out once every film is watched, and a film
         // dropped into its folder later joins the next round. A folder another
