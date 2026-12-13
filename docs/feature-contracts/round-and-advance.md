@@ -29,7 +29,7 @@ This is the same hash function `play_ordered_show.ps1` used in the legacy PowerS
 
 A single advance (`engine.advance`, persisted by `replica.advance` in one SQLite transaction) either:
 
-- Marks every supplied `(show_id, episode_id)` watched, appends a `watch_history` row per newly-watched episode, and tombstones any show whose queue is now empty — **or**
+- Marks every supplied `(show_id, episode_id)` watched, appends a `watch_history` row per newly-watched episode, and tombstones any show whose queue is now empty, unless it is kept when finished (K1) — **or**
 - Leaves the replica unchanged.
 
 There is no partial-success state. The per-show fan-out is committed as one transaction; a failure rolls back with no observable mutation.
@@ -40,13 +40,21 @@ Advancing an already-watched `(show_id, episode_id)` is a no-op for that entry �
 
 ### I4. Tombstoned shows do not appear in subsequent rounds
 
-`engine.next_round` skips shows whose `removed_at` is set (`replica.active_shows` selects `WHERE removed_at IS NULL`). Once a show is tombstoned by an advance, the next round excludes it. The show row + its episodes + its `watch_history` rows remain queryable forever — only the active-set filter changes.
+`engine.next_round` skips shows whose `removed_at` is set (`replica.active_shows` selects `WHERE removed_at IS NULL`). Once a show is tombstoned by an advance, the next round excludes it. A show kept when finished (K1) is never tombstoned by an advance or by marking it watched. The show row + its episodes + its `watch_history` rows remain queryable forever — only the active-set filter changes.
 
 ### I5. New episodes appended to an active show appear in the next round
 
 Appending episodes — `replica.add_episodes`, or a folder rescan via `shows/scan.py` — gives each new episode `position = max(position) + 1`. Since the round picks the lowest-`position` episode with `watched_at IS NULL`, newly-appended episodes only become "next" after all earlier-position unwatched episodes are watched. New episodes never jump the queue.
 
-A show's bonus material is not episodes. The scan (`scan::scan_episodes`) skips extras folders by Jellyfin's names (Behind the Scenes, Clips, Deleted Scenes, Extras, Featurettes, Interviews, Other, Samples, Scenes, Shorts, Trailers) and Specials, and a rescan removes episodes already stored from such a folder, with their round entries. Their watch history stays.
+A show's bonus material is not episodes. The scan (`scan::scan_episodes`) skips extras folders by Jellyfin's names (Behind the Scenes, Clips, Deleted Scenes, Extras, Featurettes, Interviews, Other, Sample, Samples, Scenes, Shorts, Trailers) and Specials, and a rescan removes episodes already stored from such a folder, with their round entries. Their watch history stays.
+
+### K1. A show kept when finished stays on its playlist
+
+A show listed in `shows_kept_when_finished` (Movies) is not tombstoned when its last unwatched episode is watched. It stays on its playlist with nothing to offer, so `engine.next_round` leaves it out of rounds (`first_unwatched` is empty) until it has an unwatched episode again. It is still on exactly one playlist and moves like any other show.
+
+### K2. A kept show takes in new files before a round is drawn
+
+Before a new round is drawn for a playlist (`runner.take_in_new_files`), each kept show on it scans its folder and adds the files it doesn't have, after its last episode (`replica.take_in_new_files`), so a film dropped into `S:\Jellyfin\Movies` joins the next round without a rescan. Nothing already stored moves or goes, and an unreachable folder adds nothing. The scan (`scan::scan_show`) leaves out any folder that is another show's root, so Chuck Norris Collection inside Movies stays its own show; the app's rescans and new-episode detection leave those folders out the same way.
 
 ### I6. Round size never exceeds the count of active shows
 

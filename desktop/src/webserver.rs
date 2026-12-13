@@ -1198,7 +1198,8 @@ impl ControlServer {
         let all_shows = from_database!(request, self.replica.all_shows());
 
         for show in all_shows {
-            let scanned: Vec<String> = scan::scan_episodes(&show.root_path);
+            let others = from_database!(request, self.replica.other_show_roots(&show.id));
+            let scanned: Vec<String> = scan::scan_show(&show.root_path, &others);
             let existing = from_database!(request, self.replica.episode_paths(&show.id));
             let mut new_eps = Vec::new();
 
@@ -1248,8 +1249,9 @@ impl ControlServer {
             });
         let mut added = 0usize;
         if let Some(show) = from_database!(request, self.replica.show(&sid)) {
+            let others = from_database!(request, self.replica.other_show_roots(&sid));
             let full_sorted: Vec<String> =
-                specific_episodes.unwrap_or_else(|| scan::scan_episodes(&show.root_path));
+                specific_episodes.unwrap_or_else(|| scan::scan_show(&show.root_path, &others));
             let added_ids =
                 from_database!(request, self.replica.rescan_episodes(&sid, &full_sorted));
             added = added_ids.len();
@@ -1273,8 +1275,9 @@ impl ControlServer {
             });
         let mut added = 0usize;
         if let Some(show) = from_database!(request, self.replica.show(&sid)) {
+            let others = from_database!(request, self.replica.other_show_roots(&sid));
             let full_sorted: Vec<String> =
-                specific_episodes.unwrap_or_else(|| scan::scan_episodes(&show.root_path));
+                specific_episodes.unwrap_or_else(|| scan::scan_show(&show.root_path, &others));
             let added_ids =
                 from_database!(request, self.replica.rescan_episodes(&sid, &full_sorted));
             added = added_ids.len();

@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS round_queue (
   updated_at     TEXT NOT NULL,
   dirty          INTEGER NOT NULL DEFAULT 0
 );
+-- Shows kept on their playlist when every episode is watched; each takes in
+-- new files from its folder before a round is drawn (contract K1-K2; Movies).
+CREATE TABLE IF NOT EXISTS shows_kept_when_finished (
+  show_id    TEXT PRIMARY KEY
+);
 -- One now-playing entry per playlist (contract M3).
 CREATE UNIQUE INDEX IF NOT EXISTS round_queue_one_playing ON round_queue(playlist) WHERE state='playing';
 CREATE TABLE IF NOT EXISTS episode_playback_preferences (
@@ -142,6 +147,12 @@ CREATE TRIGGER IF NOT EXISTS preferences_revision_update AFTER UPDATE ON episode
   UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
 END;
 CREATE TRIGGER IF NOT EXISTS preferences_revision_delete AFTER DELETE ON episode_playback_preferences BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
+END;
+CREATE TRIGGER IF NOT EXISTS kept_revision_insert AFTER INSERT ON shows_kept_when_finished BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
+END;
+CREATE TRIGGER IF NOT EXISTS kept_revision_delete AFTER DELETE ON shows_kept_when_finished BEGIN
   UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'revision';
 END;
 ";
@@ -373,6 +384,13 @@ impl Replica {
                 params![show.id, show.playlist, show.name, show.root_path, show.date_added, show.removed_at, updated_at],
             )
             .expect("seed show");
+            if show.kept_when_finished {
+                tx.execute(
+                    "INSERT INTO shows_kept_when_finished(show_id) VALUES(?1)",
+                    params![show.id],
+                )
+                .expect("seed kept show");
+            }
             for episode in &show.episodes {
                 tx.execute(
                     "INSERT INTO episodes(id,show_id,relative_path,position,watched_at,resume_pos,updated_at,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
@@ -830,8 +848,10 @@ impl Replica {
                 )?;
             }
 
+            // A show kept when finished stays on its playlist (K1).
             let n = tx.execute(
-                "UPDATE shows SET removed_at=?1, updated_at=?2, dirty=0 WHERE id=?3",
+                "UPDATE shows SET removed_at=?1, updated_at=?2, dirty=0 WHERE id=?3 \
+                 AND NOT EXISTS (SELECT 1 FROM shows_kept_when_finished WHERE show_id=?3)",
                 params![now, now, show_id],
             )?;
             tx.commit()?;
@@ -857,6 +877,61 @@ impl Replica {
                 params![show_id],
             )?;
             tx.commit()
+        })
+    }
+
+    /// Every non-removed show's `(id, root_path)`, for keeping one show's
+    /// files out of another's scan ([`crate::scan::outside_other_shows`]).
+    pub fn show_roots(&self) -> DbResult<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, root_path FROM shows WHERE removed_at IS NULL")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+    }
+
+    /// The roots of every non-removed show but `show_id`: the folders a scan
+    /// of `show_id` leaves out ([`crate::scan::scan_show`]).
+    pub fn other_show_roots(&self, show_id: &str) -> DbResult<Vec<String>> {
+        Ok(self
+            .show_roots()?
+            .into_iter()
+            .filter(|(id, _)| id != show_id)
+            .map(|(_, root)| root)
+            .collect())
+    }
+
+    /// Add the files of `sorted_rels` the show doesn't have yet, after its
+    /// last episode in the order given, so new files never jump the queue
+    /// (I5, K2). Nothing already stored moves or goes. Returns how many were
+    /// added.
+    pub fn take_in_new_files(&self, show_id: &str, sorted_rels: &[String]) -> DbResult<usize> {
+        let now = now();
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing: HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT relative_path FROM episodes WHERE show_id=?1")?;
+                stmt.query_map(params![show_id], |r| r.get(0))?
+                    .collect::<DbResult<_>>()?
+            };
+            let first: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM episodes WHERE show_id=?1",
+                params![show_id],
+                |r| r.get(0),
+            )?;
+            let new: Vec<&String> = sorted_rels
+                .iter()
+                .filter(|rel| !existing.contains(*rel))
+                .collect();
+            for (i, rel) in new.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO episodes(id,show_id,relative_path,position,watched_at,resume_pos,updated_at,dirty) VALUES(?1,?2,?3,?4,NULL,NULL,?5,0)",
+                    params![Uuid::new_v4().to_string(), show_id, rel, first + i as i64, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(new.len())
         })
     }
 
@@ -1410,6 +1485,11 @@ fn load_show(conn: &Connection, show_id: &str) -> DbResult<Option<Show>> {
             })
         })?
         .collect::<DbResult<_>>()?;
+    let kept_when_finished = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM shows_kept_when_finished WHERE show_id=?1)",
+        params![id],
+        |r| r.get(0),
+    )?;
     Ok(Some(Show {
         id,
         playlist,
@@ -1418,6 +1498,7 @@ fn load_show(conn: &Connection, show_id: &str) -> DbResult<Option<Show>> {
         episodes,
         removed_at,
         date_added,
+        kept_when_finished,
     }))
 }
 #[cfg(test)]
@@ -1448,6 +1529,7 @@ mod tests {
                 episodes: vec![lep("a", "a.mkv", 0), lep("b", "b.mkv", 1)],
                 removed_at: None,
                 date_added: None,
+                kept_when_finished: false,
             },
             Show {
                 id: "s2".into(),
@@ -1457,6 +1539,7 @@ mod tests {
                 episodes: vec![lep("c", "c.mkv", 0)],
                 removed_at: None,
                 date_added: None,
+                kept_when_finished: false,
             },
         ]);
     }

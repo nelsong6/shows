@@ -22,6 +22,7 @@ const EXTRAS_DIRS: &[&str] = &[
     "featurettes",
     "interviews",
     "other",
+    "sample",
     "samples",
     "scenes",
     "shorts",
@@ -121,6 +122,32 @@ pub fn scan_episodes(root_path: &str) -> Vec<String> {
     keyed.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The episodes of the show at `root_path`: [`scan_episodes`] less any folder
+/// another show owns, the roots of every other show in `other_roots`.
+pub fn scan_show(root_path: &str, other_roots: &[String]) -> Vec<String> {
+    outside_other_shows(root_path, scan_episodes(root_path), other_roots)
+}
+
+/// The scanned `rels` of the show at `root_path` that lie outside every root
+/// in `other_roots`: a folder another show owns (Chuck Norris Collection
+/// inside Movies) holds that show's episodes, not this one's.
+pub fn outside_other_shows(
+    root_path: &str,
+    rels: Vec<String>,
+    other_roots: &[String],
+) -> Vec<String> {
+    let inside: Vec<String> = other_roots
+        .iter()
+        .map(|r| format!("{}\\", r.trim_end_matches(['\\', '/']).to_lowercase()))
+        .collect();
+    rels.into_iter()
+        .filter(|rel| {
+            let abs = crate::ordering::join_path(root_path, rel).to_lowercase();
+            !inside.iter().any(|r| abs.starts_with(r.as_str()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +219,19 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "x").unwrap();
         fs::write(dir.path().join("b.nfo"), "x").unwrap();
         assert!(scan_episodes(dir.path().to_str().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn another_shows_folder_is_left_out() {
+        let rels = vec![
+            "Argo (2012)\\Argo.mkv".to_string(),
+            "Chuck Norris Collection\\Delta Force.avi".to_string(),
+        ];
+        let kept = outside_other_shows(
+            "S:\\Jellyfin\\Movies",
+            rels,
+            &["S:\\Jellyfin\\Movies\\chuck norris collection".to_string()],
+        );
+        assert_eq!(kept, vec!["Argo (2012)\\Argo.mkv".to_string()]);
     }
 }

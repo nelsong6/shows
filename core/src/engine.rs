@@ -27,6 +27,9 @@ pub struct Show {
     pub episodes: Vec<Episode>,
     pub removed_at: Option<String>, // tombstone (all episodes watched)
     pub date_added: Option<String>,
+    /// Kept on its playlist when every episode is watched (contract K1): it
+    /// sits out of rounds until new files land in its folder (Movies).
+    pub kept_when_finished: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +81,7 @@ pub fn next_round(shows: &[Show]) -> Vec<Ordered> {
 ///   history row — so re-advancing is a no-op.
 /// - I7 (per-episode skip): `episode_ids` may be any subset of the round.
 /// - I5 (tombstone): if this drains the show's last unwatched episode, set
-///   `removed_at` and return `true`.
+///   `removed_at` and return `true`, unless the show is kept when finished (K1).
 ///
 /// Mutates `show` in place; the caller persists it + the returned history.
 pub fn advance(
@@ -108,7 +111,7 @@ pub fn advance(
             break;
         }
     }
-    let removed = advanced > 0 && all_watched(&show.episodes);
+    let removed = advanced > 0 && !show.kept_when_finished && all_watched(&show.episodes);
     if removed {
         show.removed_at = Some(now.to_string());
     }
@@ -170,6 +173,7 @@ mod tests {
             episodes: eps,
             removed_at: removed_at.map(String::from),
             date_added: None,
+            kept_when_finished: false,
         }
     }
 
@@ -251,6 +255,23 @@ mod tests {
         assert_eq!(n, 1);
         assert!(removed);
         assert_eq!(s.removed_at.as_deref(), Some(NOW));
+    }
+
+    #[test]
+    fn a_kept_show_drained_stays_and_sits_out_of_the_round() {
+        let mut s = show(
+            "movies",
+            "interesting",
+            "D:\\Movies",
+            vec![ep("a", 0, Some(EARLIER)), ep("b", 1, None)],
+            None,
+        );
+        s.kept_when_finished = true;
+        let (_, n, removed) = advance(&mut s, &["b".into()], NOW);
+        assert_eq!(n, 1);
+        assert!(!removed);
+        assert_eq!(s.removed_at, None);
+        assert!(next_round(&[s]).is_empty());
     }
 
     #[test]

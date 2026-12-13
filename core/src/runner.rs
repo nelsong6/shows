@@ -1237,6 +1237,7 @@ impl Runner {
     }
 
     fn compute_and_save_new_round(&self, playlist: &str) -> DbResult<Vec<RoundEntry>> {
+        self.take_in_new_files(playlist)?;
         let round = self.fetch_round(playlist)?;
         if !round.is_empty() {
             let entries: Vec<(String, String, i32, String)> = round
@@ -1255,6 +1256,29 @@ impl Runner {
             self.replica.save_round_queue(playlist, &entries, &now)?;
         }
         Ok(round)
+    }
+
+    /// Before a round is drawn, each show on `playlist` kept when finished
+    /// takes in the files new to its folder (K2), so a film dropped into
+    /// Movies joins the next round. An unreachable folder scans empty and
+    /// adds nothing.
+    fn take_in_new_files(&self, playlist: &str) -> DbResult<()> {
+        for show in self.replica.active_shows(playlist)? {
+            if !show.kept_when_finished {
+                continue;
+            }
+            let others = self.replica.other_show_roots(&show.id)?;
+            let found = crate::scan::scan_show(&show.root_path, &others);
+            let added = self.replica.take_in_new_files(&show.id, &found)?;
+            if added > 0 {
+                log::info!(
+                    "round: {} took in {added} new file(s) from {}",
+                    show.name,
+                    show.root_path
+                );
+            }
+        }
+        Ok(())
     }
 
     // ── round build / advance (all local; sync is best-effort) ───────────
@@ -1676,6 +1700,7 @@ mod tests {
                 .collect(),
             removed_at: None,
             date_added: None,
+            kept_when_finished: false,
         }
     }
 
@@ -2238,6 +2263,59 @@ mod tests {
         run.run_loop();
         assert!(watched(&r, "a").is_some());
         assert!(watched(&r, "b").is_some());
+    }
+
+    #[test]
+    fn a_kept_show_stays_when_drained_and_takes_in_a_new_film_next_round() {
+        // SHOWS-41: Movies sits out once every film is watched, and a film
+        // dropped into its folder later joins the next round. A folder another
+        // show owns (Chuck Norris inside Movies) stays that show's.
+        let movies = tempfile::tempdir().unwrap();
+        let root = movies.path().to_str().unwrap().to_string();
+        std::fs::create_dir(movies.path().join("Argo (2012)")).unwrap();
+        std::fs::write(movies.path().join("Argo (2012)").join("Argo.mkv"), b"").unwrap();
+        std::fs::create_dir(movies.path().join("Chuck")).unwrap();
+        std::fs::write(movies.path().join("Chuck").join("Delta Force.avi"), b"").unwrap();
+        let mut kept = show("s1", "nelson", &[]);
+        kept.root_path = root.clone();
+        kept.kept_when_finished = true;
+        kept.episodes.push(Episode {
+            id: "argo".into(),
+            relative_path: "Argo (2012)\\Argo.mkv".into(),
+            position: 0,
+            watched_at: None,
+            resume_pos: None,
+        });
+        let mut chuck = show("s2", "background", &["delta"]);
+        chuck.root_path = format!("{root}\\Chuck");
+        let r = replica(&[kept, chuck]);
+        let run = runner(
+            r.clone(),
+            Arc::new(FakePlayer::default()),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+
+        r.advance(&[("s1".into(), "argo".into())]).unwrap();
+        let s1 = r.show("s1").unwrap().unwrap();
+        assert_eq!(s1.removed_at, None, "kept on its playlist");
+        assert!(run.fetch_round("nelson").unwrap().is_empty());
+
+        std::fs::create_dir(movies.path().join("Casino (1995)")).unwrap();
+        std::fs::write(movies.path().join("Casino (1995)").join("Casino.mkv"), b"").unwrap();
+        let (_, round, _) = run.next_round_from_db().unwrap();
+
+        assert_eq!(round.len(), 1);
+        let s1 = r.show("s1").unwrap().unwrap();
+        let casino = s1
+            .episodes
+            .iter()
+            .find(|e| e.relative_path == "Casino (1995)\\Casino.mkv")
+            .expect("the new film was taken in");
+        assert_eq!(round[0].episode_id, casino.id);
+        assert_eq!(casino.position, 1, "after the films already there");
+        assert_eq!(s1.episodes.len(), 2, "Chuck Norris's film stays his");
     }
 
     #[test]
