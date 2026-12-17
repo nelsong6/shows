@@ -74,6 +74,22 @@ pub fn next_round(shows: &[Show]) -> Vec<Ordered> {
     sort_round(&cands)
 }
 
+/// Where a saved round resumes, given its entries' `round_queue` states in
+/// play order (M3): at its `"playing"` entry, else at its first `"pending"`
+/// one. None when it has neither: that round is finished and the next is
+/// computed. The desktop's runner and the phone's trip both resume by this.
+pub fn resume_index<'a>(states: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+    let mut first_pending = None;
+    for (i, state) in states.into_iter().enumerate() {
+        match state {
+            "playing" => return Some(i),
+            "pending" if first_pending.is_none() => first_pending = Some(i),
+            _ => {}
+        }
+    }
+    first_pending
+}
+
 /// Mark the named episodes watched on `show`, mirroring the server's
 /// `applyAdvance`. Returns `(history rows, count newly watched, tombstoned?)`.
 ///
@@ -313,6 +329,18 @@ mod tests {
         let mut eps = vec![ep("a", 0, Some(NOW)), ep("b", 1, None)];
         assert!(!defer(&mut eps, "a")); // watched
         assert!(!defer(&mut eps, "nope")); // absent
+    }
+
+    // ── resume_index (M3) ────────────────────────────────────────────
+    #[test]
+    fn a_saved_round_resumes_at_playing_else_first_pending() {
+        assert_eq!(
+            resume_index(["watched", "pending", "playing", "pending"]),
+            Some(2)
+        );
+        assert_eq!(resume_index(["watched", "deferred", "pending"]), Some(2));
+        assert_eq!(resume_index(["watched", "deferred"]), None);
+        assert_eq!(resume_index([]), None);
     }
 
     // ── next_round (I1 selection + ordering, X1 cross-playlist) ───────

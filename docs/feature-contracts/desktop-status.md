@@ -61,6 +61,7 @@ Each `round[]` item contains:
 - `error`: why it can't be reached, or `null`.
 - `pending_watches`: watched marks not yet applied to the database.
 - `pending_leaves`: leaves (where playback left an episode; "Leaves" in [round-and-advance.md](round-and-advance.md)) not yet applied to the database.
+- `inbox`: the phone's inbox ("Inbox" in [round-and-advance.md](round-and-advance.md)): its `path`, the complete files `waiting` after the last pass, `last_applied_at` (when this computer last applied one) and `last_error` (why the last pass stopped, or null), which the overlay shows as an alert while it stands.
 
 `sync` and `startup_sync` are absent. A revision change is broadcast through the
 normal status stream so the frontend can refresh library reads after another

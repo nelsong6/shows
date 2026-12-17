@@ -73,7 +73,10 @@ A skip keeps the episode's spot: the playback position it was pressed at becomes
 The NAS SQLite database is authoritative and is opened directly by every app.
 There is no local database replica, dirty-row preference, push, pull, or merge.
 The only local write paths are the pending lists of watched marks and leaves
-under [Database outages](#database-outages).
+under [Database outages](#database-outages). The phone is the one client that can't
+open the database: it plays from a read-only snapshot
+([Trip](#trip-rounds-on-the-phone)), and its marks come home through the
+[inbox](#inbox-the-phones-marks).
 
 ### Authoritative database ordering
 
@@ -134,10 +137,27 @@ The database is on a network share, and Windows gives up an open file's handle f
 - **O2. Every watched mark goes through the pending list.** `runner.record_watched` durably appends the mark, with a skip's spot (I7), to `pending-watches-<database hash>.jsonl` in `%APPDATA%\shows`, then it is applied to the database at once if possible. There is one path, reachable or not. A list that can't be written is the only way a mark fails, and then a skip reports the failure and playback stays put.
 - **O3. Marks land when the database returns.** The revision watcher notices within its two-second poll, applies the list oldest first with each mark's original time, and restores the `playing` entry (M3). A mark applied twice changes nothing (I3), so a crash mid-replay is safe, and two computers that watched the same episode offline end with one watch.
 - **O4. Drift between computers reconciles on return, and need not be perfect.** Each computer keeps playing its loaded round. If both play the same episode, I3 settles it. Anything else drift produces, such as another computer starting a new round meanwhile, is accepted.
-- **O5. A round boundary waits.** A loaded round plays on from what is in the local cache (an episode not yet copied waits for the NAS; see "The watching cache"), but the next round can only come from the database, and waiting marks land before it is picked. The runner holds in `fetching` with the message "waiting for the NAS database", and starts again when it returns. A failed read is never read as an empty playlist: `drained` means the database said so. The same hold covers starting the app with the NAS down.
+- **O5. A round boundary waits.** A loaded round plays on from what is in the local cache (an episode not yet copied waits for the NAS; see "The watching cache"), but the next round can only come from the database, and waiting marks land before it is picked: this computer's pending list, then the phone's inbox (N6). The runner holds in `fetching` with the message "waiting for the NAS database", and starts again when it returns. A failed read is never read as an empty playlist: `drained` means the database said so. The same hold covers starting the app with the NAS down.
 - **O6. Everything else fails explicitly.** Skip, previous and Play Show work offline; Play Show navigates the loaded round. Defer and the library routes answer 503 `database_unavailable` with a message. A file loaded offline plays from the start with default tracks, a changed track or volume applies but isn't saved, and resume positions aren't saved until the database returns.
 - **O7. The outage is visible.** `database.reachable`, `database.error`, `database.pending_watches` and `database.pending_leaves` are on the status feed, the overlay shows an alert, and the player shows a message on the video when the database goes and when it returns. See [desktop-status.md](desktop-status.md).
 - **O8. Leaves wait like marks.** A leave during an outage waits in `pending-leaves-<database hash>.jsonl` beside the marks' list and lands, with the time it happened, when the database returns (LV4).
+
+#### Inbox: the phone's marks
+
+The phone is away from the NAS for days at a time, so its marks wait on the phone
+and come home as files on the NAS that every desktop applies. This is a change to
+O5 and to AGENTS.md's "no local database replica" rule: beside the pending list,
+the inbox is the one other way a write reaches the database late, and it carries
+only `watched` and `stopped` lines. `core/src/inbox.rs` owns the format and the
+applying; the phone ([Trip](#trip-rounds-on-the-phone)) writes it.
+
+- **N1. One file per send.** The phone writes each send as one file in `\\NelsonNAS\files\shows-phone\inbox\`, named `phone-<UTC yyyyMMddTHHmmssZ>-<uuid>.jsonl` (`inbox::file_name`), under that name plus `.part` until its last line is in, then renamed. A desktop applies only complete `.jsonl` files and leaves everything else in the folder alone.
+- **N2. One entry per line, tagged by `kind`.** `{"kind":"watched","show_id":…,"episode_id":…,"playlist":…,"watched_at":"<RFC 3339>"}`, with `"resume_pos":<seconds>` too when a skip left a spot (I7), or `{"kind":"stopped","show_id":…,"episode_id":…,"playlist":…,"position":<seconds>,"stopped_at":"<RFC 3339>"}`. The IDs are set, the times are RFC 3339, and a position is a finite number of seconds, at least 0. `inbox::write_line` refuses any line `inbox::parse` would refuse.
+- **N3. A watched line lands as a pending watch does.** It goes through the same `PendingWatch::commit` the pending list uses: the episode's round entry becomes `watched`, then the advance (I2) marks the episode with the line's own time in UTC, writes its history row and tombstones a show it emptied. An episode already watched stays as it was (I3).
+- **N4. A stop point lands only on an unwatched episode.** A `stopped` line sets the episode's resume position if the episode is still unwatched, checked and written in one transaction (`Replica::set_resume_if_unwatched`); otherwise it is dropped and logged. It moves no computer's `playing` entry (M3).
+- **N5. A file goes only once all of it has landed.** Files apply oldest first, by name. A malformed line is logged and skipped, and the rest of its file applies. A file is deleted only after every good line in it committed; a failure (the database, reading the file, deleting it) stops the pass, and that file and every later one wait for the next. Nothing claims a file: two desktops may apply the same one, and a crash may replay one. A watched line applied again changes nothing (I3), and a stop point sets the same position again; if a computer moved that position in between, the phone's comes back, which O4 accepts.
+- **N6. Every desktop applies the inbox.** Each applies `shows-phone\inbox` in the shared database's folder (`SHOWS_PHONE_INBOX` overrides it) at startup before its first round, at every round boundary after its own pending list (O5), and at each look of the revision watcher (O3) while the database is reachable. A missing folder holds nothing. With no desktop running the files wait, and the next one to start applies them before it picks a round. A failing inbox never holds playback: only the database does (O5).
+- **N7. The inbox is visible.** Each applied file is logged with its counts. `database.inbox` on the status feed holds the files waiting, when this computer last applied one and why its last pass stopped, and the overlay shows an alert while that error stands. See [desktop-status.md](desktop-status.md). The phone keeps its own record of every send and whether it landed.
 
 ## Defer: swap a show's next pick
 
@@ -254,6 +274,26 @@ What records no leave: the app killed or crashing (the periodic save's
 `resume_pos` is then the only place kept), and a file mpv reloads on its own.
 A load that replaces a file whose leave wasn't recorded logs a warning naming
 it, so a path missing from LV3 shows in the log.
+
+## Trip: rounds on the phone
+
+The phone ([nelsong6/shows-phone](https://forgejo.romaine.life/nelsong6/shows-phone)) plays
+shows away from home, where it can't reach the database. This section is a change to O5
+and to AGENTS.md's "no local database replica" rule: the phone carries a read-only
+snapshot of the database and plays its rounds from that, and nothing it does goes home
+but the `watched` and `stopped` lines of the [inbox](#inbox-the-phones-marks).
+`core/src/trip.rs` computes the rounds; the phone's JNI crate calls it, pinned to a
+revision of this repository.
+
+Invariants:
+
+- **T1. The snapshot is read, never written.** It is a byte copy of the database taken at home, accepted only when the file's size and last-write time are unchanged across the copy and `PRAGMA quick_check` passes. `Trip::open` opens it read-only (`Replica::open_read_only`), without applying the schema; a missing file, or one that isn't a shows database, is an error. It is never written back and never preferred over the database: each visit home replaces it.
+- **T2. One engine.** The phone's rounds come from the desktop's engine: `engine::next_round` (I1, I6), `engine::advance` for each simulated watch (so a show it empties is tombstoned, I4), and the runner's resume rule, `engine::resume_index` (M3). The phone has no ordering of its own.
+- **T3. Round 0 is the snapshot's current round.** It is what is left of the playlist's saved round from where a desktop would resume it, less every episode watched since, or the engine's next round when that round is finished. Its entries are fixed, as a loaded round's are (M1): a mark on the phone takes an entry out of it and never brings that show's next episode in.
+- **T4. The phone's marks count as watched.** Episodes the phone marked watched, landed or not, count as watched in every round: they leave round 0, and when they finish it, round 0 is the round after. Each later round is the one the engine picks once every entry of the rounds before it, and every mark of the phone's, is watched. A natural end (A1, A2) and a skip (I7) are the phone's marks.
+- **T5. Rounds are bounded.** `Trip::rounds` takes the most rounds wanted and returns fewer when the playlist runs out. A tombstoned show is never in a trip (I4), round 0 included, where a desktop's loaded round keeps an entry whose show was removed mid-round (M1). A show moved to another playlist leaves the saved round (L5).
+- **T6. The phone's controls.** Natural advance (A1, A2), skip (I7) and previous (P1) work on the phone; defer is refused there, since it needs the database (O6). The phone's `playing` place (M3) is its own and moves no computer's.
+- **T7. The phone agrees with the desktop.** For the same database, the rounds the phone computes are the rounds a desktop plays once the phone's marks have landed through the inbox. A desktop playing the same playlist at home meanwhile is drift, settled as O4 settles it. Locked by `the_phones_rounds_are_the_ones_the_desktop_plays_once_its_marks_land` in `core/src/runner.rs`.
 
 ## Advance timing (per-episode)
 

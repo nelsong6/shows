@@ -124,6 +124,13 @@ export type Status = {
     error: string | null;
     pending_watches: number;
     pending_leaves: number;
+    // The phone's inbox on the NAS; see desktop-status.md.
+    inbox?: {
+      path: string;
+      waiting: number;
+      last_applied_at: string | null;
+      last_error: string | null;
+    };
   };
   file_sync?: FileSyncStatus;
   file_copy?: FileCopyStatus;

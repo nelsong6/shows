@@ -17,6 +17,7 @@ const AUDIENCE: &str = "shows";
 type FetchKeys = Box<dyn Fn() -> Result<JwkSet, String> + Send + Sync>;
 
 pub struct TokenChecker {
+    audience: String,
     fetch: FetchKeys,
     keys: Mutex<JwkSet>,
 }
@@ -34,8 +35,15 @@ impl TokenChecker {
         Self::with_fetch(Box::new(openbao_keys))
     }
 
+    /// The same check for another service's tokens: shows-phone's home service.
+    pub fn for_audience(mut self, audience: &str) -> Self {
+        self.audience = audience.to_string();
+        self
+    }
+
     pub fn with_fetch(fetch: FetchKeys) -> Self {
         Self {
+            audience: AUDIENCE.to_string(),
             fetch,
             keys: Mutex::new(JwkSet { keys: Vec::new() }),
         }
@@ -53,14 +61,19 @@ impl TokenChecker {
     }
 
     pub fn check(&self, token: &str) -> Result<(), String> {
+        self.claims(token).map(|_| ())
+    }
+
+    /// What a good token says, such as the device it was signed for.
+    pub fn claims(&self, token: &str) -> Result<Value, String> {
         let header = decode_header(token).map_err(|_| "not a signed token")?;
         let kid = header.kid.ok_or("the token names no signing key")?;
         let key = self.key(&kid)?;
         let mut validation = Validation::new(Algorithm::ES256);
-        validation.set_audience(&[AUDIENCE]);
+        validation.set_audience(&[&self.audience]);
         validation.set_issuer(&[ISSUER]);
         decode::<Value>(token, &key, &validation)
-            .map(|_| ())
+            .map(|good| good.claims)
             .map_err(|e| format!("token refused: {e}"))
     }
 }
@@ -149,6 +162,20 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
                 .is_err()
         );
         assert!(checker.check("not a token").is_err());
+    }
+
+    #[test]
+    fn another_services_checker_takes_only_its_own_tokens_and_reads_them() {
+        let checker = checker("k1").0.for_audience("shows-phone");
+        let mut good = claims("shows-phone", ISSUER, 300);
+        good["device"] = json!("phone-shows");
+        let read = checker.claims(&token("k1", good)).unwrap();
+        assert_eq!(read["device"], "phone-shows");
+        assert!(
+            checker
+                .check(&token("k1", claims("shows", ISSUER, 300)))
+                .is_err()
+        );
     }
 
     #[test]

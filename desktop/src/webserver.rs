@@ -1718,6 +1718,18 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
             "message": format!("Playback continues. Watched marks waiting here: {waiting}. A new round has to wait for the NAS."),
             "detail": database.get("error").and_then(Value::as_str).unwrap_or(""),
         }));
+    } else if let Some(inbox) = database
+        .and_then(|d| d.get("inbox"))
+        .and_then(Value::as_object)
+        && let Some(error) = inbox.get("last_error").and_then(Value::as_str)
+    {
+        let waiting = inbox.get("waiting").and_then(Value::as_u64).unwrap_or(0);
+        alerts.push(json!({
+            "level": "warning",
+            "title": "Phone inbox not applied",
+            "message": format!("Sends from the phone waiting on the NAS: {waiting}. They apply on the next look once this clears."),
+            "detail": error,
+        }));
     }
     let round_unplayable = status
         .get("error_kind")
@@ -2357,6 +2369,35 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         status.insert(
             "database".into(),
             json!({"reachable": true, "pending_watches": 0}),
+        );
+        assert_eq!(status_alerts(&status), json!([]));
+    }
+
+    #[test]
+    fn status_alerts_report_a_phone_inbox_that_could_not_be_applied() {
+        let mut status = serde_json::Map::new();
+        status.insert(
+            "database".into(),
+            json!({
+                "reachable": true, "pending_watches": 0,
+                "inbox": {"waiting": 2, "last_applied_at": null,
+                          "last_error": "phone-1.jsonl could not be read: access denied"},
+            }),
+        );
+
+        let alerts = status_alerts(&status);
+
+        assert_eq!(alerts[0]["title"], "Phone inbox not applied");
+        assert!(alerts[0]["message"].as_str().unwrap().contains("NAS: 2"));
+        assert_eq!(
+            alerts[0]["detail"],
+            "phone-1.jsonl could not be read: access denied"
+        );
+
+        status.insert(
+            "database".into(),
+            json!({"reachable": true, "pending_watches": 0,
+                   "inbox": {"waiting": 0, "last_applied_at": null, "last_error": null}}),
         );
         assert_eq!(status_alerts(&status), json!([]));
     }

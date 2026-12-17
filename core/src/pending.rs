@@ -20,6 +20,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::replica::{DbResult, Replica};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingWatch {
     pub show_id: String,
@@ -32,6 +34,21 @@ pub struct PendingWatch {
     /// episode to replay from the start (P2). A line without it, as earlier
     /// releases wrote, reads as None.
     pub resume_pos: Option<f64>,
+}
+
+impl PendingWatch {
+    /// Land this mark in the database at the time it was watched: its round
+    /// entry becomes `watched`, then the episode is advanced (I2), which writes
+    /// its history row, keeps a skip's spot (I7) and tombstones a show it emptied. An episode already
+    /// watched stays as it was (I3), so landing a mark again changes nothing.
+    /// Every watched mark lands this way, a phone's included ("Inbox" in the
+    /// contract). Returns how many episodes were newly watched and the shows
+    /// it tombstoned.
+    pub fn commit(&self, replica: &Replica) -> DbResult<(usize, Vec<String>)> {
+        replica.update_round_entry_state(&self.episode_id, "watched", &self.playlist)?;
+        let pairs = [(self.show_id.clone(), self.episode_id.clone())];
+        replica.advance_at(&pairs, &self.watched_at, self.resume_pos)
+    }
 }
 
 /// A kind of write that waits in its own list.

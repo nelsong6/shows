@@ -23,6 +23,7 @@ mod webserver;
 use std::sync::{Arc, mpsc::sync_channel};
 use std::time::{Duration, Instant};
 
+use shows_core::inbox::Inbox;
 use shows_core::leaves::LeaveLog;
 use shows_core::pending::PendingWatches;
 use shows_core::playlist::PlaylistChoice;
@@ -109,6 +110,7 @@ fn database_publisher(
     replica: Arc<Replica>,
     pending: Arc<PendingWatches>,
     leaves: Arc<LeaveLog>,
+    inbox: Arc<Inbox>,
     path: String,
 ) -> Arc<dyn Fn(Option<i64>) + Send + Sync> {
     let last = std::sync::Mutex::new((0, serde_json::Value::Null));
@@ -139,12 +141,24 @@ fn database_publisher(
                 "error": replica.failure(),
                 "pending_watches": pending.count(),
                 "pending_leaves": leaves.count(),
+                "inbox": inbox_status(&inbox),
             }
         });
         if next != last.1 {
             *last = (known, next.clone());
             server.push_raw(next);
         }
+    })
+}
+
+/// `database.inbox` on the status feed.
+fn inbox_status(inbox: &Inbox) -> serde_json::Value {
+    let status = inbox.status();
+    serde_json::json!({
+        "path": inbox.dir().to_string_lossy(),
+        "waiting": status.waiting,
+        "last_applied_at": status.last_applied_at,
+        "last_error": status.last_error,
     })
 }
 
@@ -224,6 +238,8 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         &shared_db_path,
         std::env::var("COMPUTERNAME").unwrap_or_default(),
     ));
+    let inbox = Arc::new(Inbox::new(phone_inbox_dir(&shared_db_path)));
+    log::info!("applying the phone's inbox at {}", inbox.dir().display());
 
     // Releases embed the overlay. Debug builds use the tracked Vite server.
     let server = ControlServer::new(replica.clone(), choice.clone());
@@ -232,6 +248,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         replica.clone(),
         pending.clone(),
         leaves.clone(),
+        inbox.clone(),
         shared_db_path.clone(),
     );
     publish_database(replica.revision().ok());
@@ -379,15 +396,18 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             })),
         }
     };
-    let runner = Arc::new(Runner::new(
-        replica.clone(),
-        pending.clone(),
-        leaves,
-        player.clone() as Arc<dyn PlayerOps>,
-        choice,
-        stop.clone(),
-        cb,
-    ));
+    let runner = Arc::new(
+        Runner::new(
+            replica.clone(),
+            pending.clone(),
+            leaves,
+            player.clone() as Arc<dyn PlayerOps>,
+            choice,
+            stop.clone(),
+            cb,
+        )
+        .with_inbox(inbox),
+    );
 
     server.set_player(player.clone());
     server.set_runner(runner.clone());
@@ -454,7 +474,8 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     // Watches the shared revision. A share can't push a change, so this polls,
-    // and it is what notices the database going away and coming back.
+    // and it is what notices the database going away and coming back. Each
+    // look also applies the phone's inbox.
     {
         let (r, watcher_stop) = (runner.clone(), stop.clone());
         std::thread::Builder::new()
@@ -508,6 +529,20 @@ fn shared_db_path() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "S:\\shows.db".to_string())
+}
+
+/// Where the phone's sends land: `shows-phone\inbox` beside the shared
+/// database, or `SHOWS_PHONE_INBOX`. See "Inbox" in round-and-advance.md.
+fn phone_inbox_dir(shared_db_path: &str) -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("SHOWS_PHONE_INBOX").filter(|s| !s.is_empty()) {
+        return dir.into();
+    }
+    let database = std::path::Path::new(shared_db_path);
+    database
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("shows-phone")
+        .join("inbox")
 }
 
 /// Marks the given episodes watched through the player's own advance (I2, I3) and

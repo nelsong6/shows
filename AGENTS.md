@@ -13,7 +13,7 @@ When extending a feature documented at `docs/feature-contracts/`, name the affec
 The Rust desktop is the engine. Round selection, advance, defer, resume, library management, and watch history run directly against the authoritative SQLite database on the NAS, normally `S:\shows.db`:
 
 - `SHOWS_SHARED_DB` overrides the shared database path.
-- There is no local database replica, dirty-row preference, or manual sync. The local write paths are the pending lists of watched marks and leaves described under "Shared database and concurrency".
+- There is no local database replica, dirty-row preference, or manual sync. The local write paths are the pending lists of watched marks and leaves described under "Shared database and concurrency", and the inbox the phone's marks come home through. The phone alone carries a read-only snapshot of the database, to work out its rounds away from home ("Trip" in `docs/feature-contracts/round-and-advance.md`).
 - SQLite commit order is authoritative when multiple computers write.
 - Database triggers increment a shared revision; running apps watch it so externally committed edits refresh their status consumers.
 - Playback reads media from the playlist's own folder in `D:\Downloads\Watching`: each episode's load waits only for its own file, and a background copier keeps the episode playing and the next four copied from the NAS, into the next round when this one is nearly done (`core/src/copier.rs`). Each playlist's files stay cached while another plays. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
@@ -32,6 +32,8 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     replica.rs        authoritative SQLite schema, reads, and transactions
     pending.rs        local lists of writes on their way to the database
     leaves.rs         where playback left each episode (the append-only playback_leaves record)
+    trip.rs           the phone's coming rounds, from a read-only snapshot
+    inbox.rs          the files the phone's marks come home in, applied by every desktop
     playlist.rs       the playlist this computer plays
     engine.rs         pure round/advance/defer engine
     runner.rs         round-robin runner and local media cache orchestration

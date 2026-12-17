@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use crate::copier::{CacheReport, Copier, CopyItem, Plan};
 use crate::engine;
+use crate::inbox::Inbox;
 use crate::leaves::{LeaveLog, LeaveReason, PlaybackLeave};
 use crate::pending::{PendingWatch, PendingWatches};
 use crate::playlist::PlaylistChoice;
@@ -440,6 +441,8 @@ pub struct Runner {
     pending: Arc<PendingWatches>,
     /// Where playback left each episode, on its way to the database.
     leaves: Arc<LeaveLog>,
+    /// The phone's inbox this computer applies, if it has one.
+    inbox: Option<Arc<Inbox>>,
     /// Whether the last [`Runner::check_database`] reached the database.
     database_seen: AtomicBool,
     player: Arc<dyn PlayerOps>,
@@ -479,6 +482,7 @@ impl Runner {
             replica,
             pending,
             leaves,
+            inbox: None,
             database_seen: AtomicBool::new(true),
             player,
             choice,
@@ -500,6 +504,13 @@ impl Runner {
             copier,
             revision_seen: Mutex::new(None),
         }
+    }
+
+    /// Apply the phone's inbox at startup before the first round, at every
+    /// round boundary and on each look at the database ("Inbox" in the contract).
+    pub fn with_inbox(mut self, inbox: Arc<Inbox>) -> Runner {
+        self.inbox = Some(inbox);
+        self
     }
 
     pub fn run(&self) {
@@ -614,11 +625,13 @@ impl Runner {
     }
 
     /// The next round to play and the playlist it comes from, none when the
-    /// library has no shows. Waiting marks land first: a round picked without
-    /// them would offer episodes that have already been watched.
+    /// library has no shows. Waiting marks land first, this computer's and the
+    /// phone's: a round picked without them would offer episodes that have
+    /// already been watched.
     fn next_round_from_db(&self) -> DbResult<(Option<String>, Vec<RoundEntry>, usize)> {
         self.apply_pending()?;
         self.apply_pending_leaves();
+        self.apply_inbox();
         let Some(playlist) = self.resolve_playlist()? else {
             return Ok((None, vec![], 0));
         };
@@ -729,6 +742,7 @@ impl Runner {
             self.player
                 .show_text(&format!("NAS back, watched marks applied: {waiting}"), 5000);
         }
+        self.apply_inbox();
         let changed = {
             let mut seen = self.revision_seen.lock().unwrap();
             let changed = *seen != revision;
@@ -1184,8 +1198,7 @@ impl Runner {
     fn load_round_from_db(&self, playlist: &str) -> DbResult<(Vec<RoundEntry>, usize)> {
         let raw = self.replica.get_round_queue()?;
         let mut round = Vec::new();
-        let mut playing_pos = None;
-        let mut first_pending_pos = None;
+        let mut states = Vec::new();
 
         for (ep_id, show_id, play_order, state, queued_in, _updated_at, _dirty) in raw {
             if queued_in != playlist {
@@ -1220,20 +1233,18 @@ impl Runner {
                 watched: ep.watched_at.is_some(),
             };
 
-            if state == "playing" {
-                playing_pos = Some(round.len());
-            } else if state == "pending" && first_pending_pos.is_none() {
-                first_pending_pos = Some(round.len());
-            }
+            states.push(state);
             round.push(entry);
         }
 
         // Resume where playback last was, even on an already-watched episode;
         // a round with nothing playing starts at its first pending entry.
-        Ok(match playing_pos.or(first_pending_pos) {
-            Some(pos) => (round, pos),
-            None => (vec![], 0),
-        })
+        Ok(
+            match engine::resume_index(states.iter().map(String::as_str)) {
+                Some(pos) => (round, pos),
+                None => (vec![], 0),
+            },
+        )
     }
 
     fn compute_and_save_new_round(&self, playlist: &str) -> DbResult<Vec<RoundEntry>> {
@@ -1346,14 +1357,17 @@ impl Runner {
     }
 
     fn commit_watch(&self, watch: &PendingWatch) -> DbResult<AdvanceResult> {
-        self.replica
-            .update_round_entry_state(&watch.episode_id, "watched", &watch.playlist)?;
-        let pairs = [(watch.show_id.clone(), watch.episode_id.clone())];
-        let (advanced_count, removed_ids) =
-            self.replica
-                .advance_at(&pairs, &watch.watched_at, watch.resume_pos)?;
+        let (advanced_count, removed_ids) = watch.commit(&self.replica)?;
+        Ok(AdvanceResult {
+            advanced_count,
+            removed_shows: self.removed_shows(&removed_ids)?,
+        })
+    }
+
+    /// The overlay's "just finished" reveal for each tombstoned show.
+    fn removed_shows(&self, show_ids: &[String]) -> DbResult<Vec<RemovedShow>> {
         let mut removed_shows = Vec::new();
-        for sid in &removed_ids {
+        for sid in show_ids {
             let v = self.replica.reveal(sid)?;
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
             removed_shows.push(RemovedShow {
@@ -1363,10 +1377,33 @@ impl Runner {
                 last_played_at: s("last_played_at"),
             });
         }
-        Ok(AdvanceResult {
-            advanced_count,
-            removed_shows,
-        })
+        Ok(removed_shows)
+    }
+
+    /// Land what the phone sent (see "Inbox" in the contract): every complete
+    /// file in the inbox folder, oldest first. A computer without an inbox
+    /// does nothing. Its outcome goes to the status feed; a failure leaves the
+    /// files where they are for the next look and never holds playback.
+    fn apply_inbox(&self) {
+        let Some(inbox) = &self.inbox else {
+            return;
+        };
+        let report = inbox.apply(&self.replica);
+        if report.advanced_count > 0 || !report.removed_shows.is_empty() {
+            let removed_shows = self
+                .removed_shows(&report.removed_shows)
+                .unwrap_or_else(|e| {
+                    log::warn!("finished shows could not be read for the reveal: {e}");
+                    Vec::new()
+                });
+            if let Some(cb) = &self.cb.on_advance {
+                cb(&AdvanceResult {
+                    advanced_count: report.advanced_count,
+                    removed_shows,
+                });
+            }
+        }
+        self.database_changed();
     }
 
     fn database_changed(&self) {
@@ -3362,6 +3399,156 @@ mod tests {
         let (_, round, _) = run.next_round_from_db().unwrap();
 
         assert_ne!(round[0].episode_id, first_pick.episode_id);
+    }
+
+    /// Plays every round to its end, from where it resumes, and records the
+    /// episodes of each that weren't already watched, until `rounds` rounds
+    /// have played.
+    fn record_rounds(
+        r: Arc<Replica>,
+        inbox: Option<Arc<Inbox>>,
+        rounds: usize,
+    ) -> Vec<Vec<String>> {
+        let p = Arc::new(FakePlayer::default());
+        let stop = StopFlag::new();
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let (seen, reader) = (played.clone(), r.clone());
+        let cb = Callbacks {
+            on_round: Some(Box::new(move |round, pos| {
+                let unwatched = round[pos..]
+                    .iter()
+                    .filter(|e| {
+                        let show = reader.show(&e.show_id).unwrap().unwrap();
+                        show.episodes
+                            .iter()
+                            .any(|x| x.id == e.episode_id && x.watched_at.is_none())
+                    })
+                    .map(|e| e.episode_id.clone())
+                    .collect();
+                seen.lock().unwrap().push(unwatched);
+            })),
+            ..Default::default()
+        };
+        let mut run = Runner::new(
+            r,
+            pending(),
+            leave_log(),
+            p.clone(),
+            Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
+            stop.clone(),
+            cb,
+        );
+        if let Some(inbox) = inbox {
+            run = run.with_inbox(inbox);
+        }
+        let run = Arc::new(run);
+        let (run2, stop2, count) = (run.clone(), stop.clone(), played.clone());
+        p.set_on_wait(Box::new(move || {
+            let (n, pos) = {
+                let inner = run2.inner.lock().unwrap();
+                (inner.round.as_ref().map(Vec::len).unwrap_or(0), inner.pos)
+            };
+            for i in pos..n {
+                play_sim(&run2, i);
+            }
+            if count.lock().unwrap().len() >= rounds {
+                stop2.set();
+            }
+        }));
+        run.run_loop();
+        played.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn the_phones_rounds_are_the_ones_the_desktop_plays_once_its_marks_land() {
+        // Trip contract: the same database gives the phone the rounds a desktop
+        // plays, with the phone's marks landed through the inbox.
+        let nas = Nas::new();
+        let eps = |p: &str| [1, 2, 3].map(|i| format!("{p}{i}"));
+        let library: Vec<Show> = ["s1", "s2", "s3", "s4"]
+            .iter()
+            .map(|sid| {
+                let e = eps(sid);
+                show(
+                    sid,
+                    "nelson",
+                    &e.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .chain([show("s5", "couple", &["x1"])])
+            .collect();
+        let r = nas.replica(&library);
+
+        // A desktop finishes the round's first episode and stops in the second.
+        let p = Arc::new(FakePlayer::default());
+        let stop = StopFlag::new();
+        let first = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            stop.clone(),
+            Callbacks::default(),
+        );
+        let (run2, stop2) = (first.clone(), stop.clone());
+        p.set_on_wait(Box::new(move || {
+            play_sim(&run2, 0);
+            run2.on_file_loaded(1);
+            stop2.set();
+        }));
+        first.run_loop();
+        drop(first);
+        let round: Vec<String> = r
+            .get_round_queue()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.4 == "nelson")
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(round.len(), 4);
+
+        // The phone's snapshot, and the two episodes it watched from it: the
+        // one the desktop stopped in, and the next.
+        let snapshot = nas.dir.path().join("snapshot.db");
+        std::fs::copy(nas.path(), &snapshot).unwrap();
+        let trip = crate::trip::Trip::open(snapshot.to_str().unwrap()).unwrap();
+        let phone_watched: HashSet<String> = round[1..3].iter().cloned().collect();
+        let phone: Vec<Vec<String>> = trip
+            .rounds("nelson", &phone_watched, 3)
+            .into_iter()
+            .map(|round| round.into_iter().map(|e| e.episode_id).collect())
+            .collect();
+
+        // Its marks come home, and a desktop plays on.
+        let inbox_dir = nas.dir.path().join("inbox");
+        std::fs::create_dir(&inbox_dir).unwrap();
+        let mut file = Vec::new();
+        for episode_id in &round[1..3] {
+            let show_id = r
+                .all_shows()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.episodes.iter().any(|e| &e.id == episode_id))
+                .unwrap()
+                .id;
+            crate::inbox::write_line(
+                &mut file,
+                &crate::inbox::Entry::Watched {
+                    show_id,
+                    episode_id: episode_id.clone(),
+                    playlist: "nelson".into(),
+                    watched_at: chrono::Utc::now().to_rfc3339(),
+                    resume_pos: None,
+                },
+            )
+            .unwrap();
+        }
+        std::fs::write(inbox_dir.join(crate::inbox::new_file_name()), file).unwrap();
+        let desktop = record_rounds(r, Some(Arc::new(Inbox::new(inbox_dir.clone()))), 3);
+
+        assert_eq!(phone, desktop);
+        assert_eq!(phone[0], round[3..].to_vec());
+        assert_eq!(phone.len(), 3);
+        assert!(std::fs::read_dir(&inbox_dir).unwrap().next().is_none());
     }
 
     fn holding_run(

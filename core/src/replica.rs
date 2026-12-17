@@ -211,6 +211,9 @@ impl Default for LeaveCap {
 pub struct Replica {
     path: String,
     leave_cap: Mutex<LeaveCap>,
+    /// How a connection is opened: read-write normally, read-only for a
+    /// snapshot ([`Replica::open_read_only`]).
+    flags: OpenFlags,
     /// `None` while the database can't be reached: calls then fail at once
     /// instead of waiting on the network, and [`Replica::revision`] reconnects.
     connection: Mutex<Option<Connection>>,
@@ -245,11 +248,19 @@ fn unreachable_error() -> DbError {
     )
 }
 
+/// A read-only connection is a snapshot's: it is read as it is, so the schema
+/// is never applied to it.
 fn open_connection(path: &str, flags: OpenFlags) -> DbResult<Connection> {
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(std::time::Duration::from_secs(15))?;
-    conn.execute_batch(SCHEMA)?;
+    if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        conn.execute_batch(SCHEMA)?;
+    }
     Ok(conn)
+}
+
+fn read_only_flags() -> OpenFlags {
+    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -271,14 +282,9 @@ impl Replica {
     /// Open `path`. An unreachable database still gives a replica: it fails
     /// each call explicitly until [`Replica::revision`] gets a connection.
     pub fn connect(path: &str) -> Replica {
-        let opened = open_connection(path, OpenFlags::default());
-        let replica = Replica {
-            path: path.to_string(),
-            leave_cap: Mutex::new(LeaveCap::default()),
-            connection: Mutex::new(None),
-            reachable: AtomicBool::new(false),
-            last_failure: Mutex::new(None),
-        };
+        let flags = OpenFlags::default();
+        let opened = open_connection(path, flags);
+        let replica = Replica::unconnected(path, flags);
         match opened {
             Ok(conn) => replica.install(conn),
             Err(e) => replica.record_failure(&e),
@@ -286,12 +292,50 @@ impl Replica {
         replica
     }
 
+    /// Open a snapshot of the database read-only: nothing is written to it,
+    /// the schema included. A file that isn't a shows database, or is missing,
+    /// is an error, since a snapshot is only ever read (see "Trip" in
+    /// `docs/feature-contracts/round-and-advance.md`).
+    pub fn open_read_only(path: &str) -> DbResult<Replica> {
+        let flags = read_only_flags();
+        let conn = open_connection(path, flags)?;
+        conn.query_row("SELECT COUNT(*) FROM shows", [], |r| r.get::<_, i64>(0))?;
+        let replica = Replica::unconnected(path, flags);
+        replica.install(conn);
+        Ok(replica)
+    }
+
+    /// An error naming what SQLite found wrong with the file, if anything.
+    pub fn quick_check(&self) -> DbResult<()> {
+        self.with_conn(|conn| {
+            let found: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+            if found == "ok" {
+                return Ok(());
+            }
+            Err(DbError::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(found),
+            ))
+        })
+    }
+
+    fn unconnected(path: &str, flags: OpenFlags) -> Replica {
+        Replica {
+            path: path.to_string(),
+            leave_cap: Mutex::new(LeaveCap::default()),
+            flags,
+            connection: Mutex::new(None),
+            reachable: AtomicBool::new(false),
+            last_failure: Mutex::new(None),
+        }
+    }
+
     /// Reconnections never create the file: a missing database is a failure,
     /// not an empty library.
     fn reopen(&self) -> DbResult<Connection> {
         open_connection(
             &self.path,
-            OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE),
+            self.flags.difference(OpenFlags::SQLITE_OPEN_CREATE),
         )
     }
 
@@ -648,6 +692,36 @@ impl Replica {
     pub fn set_resume(&self, episode_id: &str, pos: Option<f64>) -> DbResult<()> {
         let now = now();
         self.with_conn(|conn| write_resume(conn, episode_id, pos, &now))
+    }
+
+    /// Set `episode_id`'s resume position only while it is unwatched, checked
+    /// and written in one transaction, so a stop point made elsewhere (the
+    /// phone's, see "Inbox" in the contract) never puts a position back on an
+    /// episode watched meanwhile. Returns whether the episode is unwatched and
+    /// now holds `pos`; false for a watched or unknown episode.
+    pub fn set_resume_if_unwatched(&self, episode_id: &str, pos: f64) -> DbResult<bool> {
+        let now = now();
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let found = tx
+                .query_row(
+                    "SELECT watched_at IS NULL, resume_pos FROM episodes WHERE id=?1",
+                    params![episode_id],
+                    |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<f64>>(1)?)),
+                )
+                .optional()?;
+            let Some((true, current)) = found else {
+                return Ok(false);
+            };
+            if !resume_pos_matches(current, Some(pos)) {
+                tx.execute(
+                    "UPDATE episodes SET resume_pos=?1, updated_at=?2, dirty=0 WHERE id=?3",
+                    params![pos, now, episode_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
     }
 
     pub fn set_subtitle_track(&self, episode_id: &str, sid: &str) -> DbResult<()> {
@@ -2292,5 +2366,48 @@ mod tests {
         assert_eq!(r.leaves("b").unwrap().len(), 1);
         // Recording a leave is not a library change other computers refresh for.
         assert_eq!(r.revision().unwrap(), 41);
+    }
+
+    #[test]
+    fn a_snapshot_opens_read_only_and_is_never_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (r, path) = on_disk(&dir);
+        drop(r);
+        let before = std::fs::read(&path).unwrap();
+
+        let snapshot = Replica::open_read_only(path.to_str().unwrap()).unwrap();
+        assert_eq!(ids(&snapshot.active_shows("nelson").unwrap()).len(), 2);
+        assert!(snapshot.set_resume("a", Some(50.0)).is_err());
+
+        drop(snapshot);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_missing_or_foreign_snapshot_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        assert!(Replica::open_read_only(missing.to_str().unwrap()).is_err());
+        assert!(!missing.exists(), "a snapshot is never created");
+
+        let foreign = dir.path().join("foreign.db");
+        Connection::open(&foreign)
+            .unwrap()
+            .execute_batch("CREATE TABLE other(x)")
+            .unwrap();
+        assert!(Replica::open_read_only(foreign.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_stop_point_lands_only_on_an_unwatched_episode() {
+        let r = Replica::new(":memory:");
+        seed(&r);
+        r.advance(&[("s1".into(), "a".into())]).unwrap();
+
+        assert!(r.set_resume_if_unwatched("b", 300.0).unwrap());
+        assert_eq!(r.resume_pos("b").unwrap(), Some(300.0));
+        assert!(!r.set_resume_if_unwatched("a", 300.0).unwrap());
+        assert_eq!(r.resume_pos("a").unwrap(), None);
+        assert!(!r.set_resume_if_unwatched("nope", 300.0).unwrap());
     }
 }
