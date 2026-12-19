@@ -1,5 +1,7 @@
 param(
-  [string]$DbPath = (Join-Path $env:APPDATA "shows\replica.db")
+  # The authoritative database on the NAS; SHOWS_SHARED_DB overrides it as it does for the app.
+  [string]$DbPath = $(if ($env:SHOWS_SHARED_DB) { $env:SHOWS_SHARED_DB } else { "S:\shows.db" }),
+  [string[]]$LibraryRoots = @("S:\Jellyfin\Shows", "S:\Jellyfin\Movies")
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,7 +22,9 @@ import sqlite3
 import sys
 
 db_path = sys.argv[1]
-conn = sqlite3.connect(db_path)
+library_roots = sys.argv[2:]
+# Read-only: the audit never writes to the shared database.
+conn = sqlite3.connect("file:" + db_path.replace("\\", "/") + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 
 shows = conn.execute(
@@ -50,7 +54,8 @@ def report(title, rows):
 weird_roots = []
 for s in shows:
     root = s["root_path"] or ""
-    if not root or root.startswith("D:\\Downloads\\Group-Nelson") or not os.path.isabs(root):
+    under_library = any(root.lower().startswith(lib.lower() + "\\") or root.lower() == lib.lower() for lib in library_roots)
+    if not root or not os.path.isabs(root) or (not s["removed_at"] and not under_library):
         weird_roots.append(f'{s["name"]} [{s["playlist"]}] root={root!r}')
 
 removed_with_live = []
@@ -98,6 +103,27 @@ for q in queue:
             f'{s["name"]} queue_playlist={q["playlist"]} show_playlist={s["playlist"]} episode={q["episode_id"]}'
         )
 
+# Show folders in the library that no show's root is in or under: on disk, on no list.
+# Movies is one show (the kept Movies list), so only Shows' folders are checked.
+roots = [(s["root_path"] or "").rstrip("\\/").lower() for s in shows]
+unlisted = []
+for lib in library_roots:
+    if lib.lower() in roots or not os.path.isdir(lib):
+        continue
+    for d in sorted(os.listdir(lib)):
+        p = os.path.join(lib, d).lower()
+        if os.path.isdir(os.path.join(lib, d)) and not any(r == p or r.startswith(p + "\\") for r in roots):
+            unlisted.append(os.path.join(lib, d))
+
+missing_files = [
+    f'{shows_by_id[e["show_id"]]["name"]}: {e["relative_path"]}'
+    for e in episodes
+    if e["show_id"] in shows_by_id
+    and not shows_by_id[e["show_id"]]["removed_at"]
+    and not e["watched_at"]
+    and not os.path.exists(os.path.join(shows_by_id[e["show_id"]]["root_path"], e["relative_path"]))
+]
+
 print(f"Database: {db_path}")
 print(f"Shows: {len(shows)}  Episodes: {len(episodes)}  History: {len(history)}  Queue: {len(queue)}")
 report("weird roots", weird_roots)
@@ -107,12 +133,14 @@ report("orphan history", orphan_history)
 report("orphan round queue", orphan_queue)
 report("duplicate absolute paths", duplicate_paths)
 report("queue playlist mismatches", playlist_mismatch)
+report("library folders on no list", unlisted)
+report("unwatched episodes missing on disk", missing_files)
 '@
 
 $temp = New-TemporaryFile
 try {
   Set-Content -LiteralPath $temp -Value $script -Encoding UTF8
-  & $python.Source $temp $DbPath
+  & $python.Source -I $temp $DbPath @LibraryRoots
 } finally {
   Remove-Item -LiteralPath $temp -Force
 }

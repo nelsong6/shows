@@ -100,6 +100,8 @@ New-PSDrive -Name S -PSProvider FileSystem -Root "\\NelsonNAS\files" -Persist
 
 Show roots live in `S:\Jellyfin\Shows\<Title (Year)>`, films in `S:\Jellyfin\Movies`: the one folder Jellyfin reads, so every show on a list is in Jellyfin too. A show that is one season of a series has its root in that series' folder (`Fallout (2024)\Fallout - Season 2`). Downloads in progress are in `S:\Jellyfin\.incomplete`; qBittorrent finishes them into `Shows`, or `Movies` with the `movies` category (nelsong6/torrent). See `docs/new-computer-setup.md` for install, database, and file-cache checks.
 
+Checking the library (new downloads on a list, folders kept off on purpose, what there is to download) and the no-spoilers rule for talking to Nelson about shows: `docs/library.md`.
+
 ## Build and local testing
 
 Use the fast development loop before opening a PR. See
