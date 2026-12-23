@@ -52,3 +52,11 @@ repair controls only for genuinely bad current-round entries.
 PowerShell 7, Rust, Node, devctl and the installed release (for its libmpv) are
 required. `scripts/dev-shows.ps1` selects the current Shows worktree when run inside
 one. See [Developing Shows](development.md) for previews and warm builds.
+
+## Linux
+
+The share is mounted at `/mnt/files`, by the name `nas.home.romaine.life`.
+at-update doesn't install on Linux: `~/.local/bin/shows` starts the app and first
+copies a newer build from `S:\Software\shows-linux`, when there is one. Build with
+`cargo build --release` where GTK 3 and WebKitGTK 4.1's development packages are;
+running needs `libmpv2` and `libwebkit2gtk-4.1-0`.

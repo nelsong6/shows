@@ -1,6 +1,6 @@
 # shows
 
-Windows desktop app that drives libmpv for deterministic round-robin TV playback. The current product has no AKS service, HTTP API, Cosmos database, or authentication flow.
+Desktop app for Windows and Linux that drives libmpv for deterministic round-robin TV playback. The current product has no AKS service, HTTP API, Cosmos database, or authentication flow.
 
 ## Quality timeframe
 
@@ -18,6 +18,8 @@ The Rust desktop is the engine. Round selection, advance, defer, resume, library
 - Database triggers increment a shared revision; running apps watch it so externally committed edits refresh their status consumers.
 - Playback reads media from the playlist's own folder in `D:\Downloads\Watching`: each episode's load waits only for its own file, and a background copier keeps the episode playing and the next four copied from the NAS, into the next round when this one is nearly done (`core/src/copier.rs`). Each playlist's files stay cached while another plays. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
 
+On Linux the share is `/mnt/files` (`SHOWS_NAS_ROOT` overrides it) and the cache `~/.cache/shows/Watching`. The database and the round order keep the `S:\` paths; only opening a file goes through `core/src/nas.rs`. SQLite there writes only with `desktop/src/linux/locks.rs`, which takes the share's locks as its Windows code does.
+
 There is no Cosmos or web-API source of truth in the current implementation.
 
 ## Layout
@@ -27,6 +29,7 @@ Cargo.toml            Cargo workspace (core, control, desktop)
 core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
   src/
     ordering.rs       SHA-256 path ordering
+    nas.rs            where the library's S:\ paths are on this computer
     scan.rs           folder scanning and episode discovery
     copier.rs         copies the round's next episodes into the watching cache
     replica.rs        authoritative SQLite schema, reads, and transactions
@@ -38,7 +41,7 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     engine.rs         pure round/advance/defer engine
     runner.rs         round-robin runner and local media cache orchestration
     model.rs          persisted row types
-desktop/              shows-desktop; Windows shell and the only unsafe code
+desktop/              shows-desktop; the window and the only unsafe code
   build.rs            builds the React overlay into a release
   src/
     main.rs           process wiring and shared/local database configuration
@@ -47,6 +50,7 @@ desktop/              shows-desktop; Windows shell and the only unsafe code
     mpv.rs            dynamically loaded libmpv FFI
     player.rs         player wrapper and event pump
     webserver.rs      localhost overlay/status/control server
+    linux/            the Linux window (GTK, WebKit), NAS database locks
 frontend/             Vite, React, and TypeScript overlay
 docs/
   feature-contracts/  durable behavior and UI contracts
