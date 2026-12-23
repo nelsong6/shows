@@ -17,9 +17,17 @@ shows-core = { version = "0.1.0", path = "../core" }
 shows-control = { git = "https://forgejo.romaine.life/ix/shows-control", tag = "v0.1.0" }
 tiny_http = "0.12.0"
 rfd = "0.17"
+
+[target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_DirectComposition", "Win32_Graphics_OpenGL", "Win32_Media_Audio", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+
+[target.'cfg(not(windows))'.dependencies]
+glow = "0.16"
+gtk = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
+
 [dev-dependencies]
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 tempfile = "3.27.0"

@@ -1105,7 +1105,11 @@ impl ControlServer {
 
     fn library_pick_folder(self: &Arc<Self>, request: Request) {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            respond_json(request, 200, &json!({"path": path.to_string_lossy()}));
+            respond_json(
+                request,
+                200,
+                &json!({"path": shows_core::nas::shown(&path)}),
+            );
         } else {
             respond_json(request, 200, &json!({"path": null}));
         }
@@ -1164,21 +1168,21 @@ impl ControlServer {
         }
 
         let mut unadded = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&parent) {
+        if let Ok(entries) = std::fs::read_dir(shows_core::nas::local(&parent)) {
             let existing_shows = from_database!(request, self.replica.all_shows());
             for entry in entries.flatten() {
                 if let Ok(file_type) = entry.file_type()
                     && file_type.is_dir()
                 {
                     let path = entry.path();
-                    let path_str = path.to_string_lossy().to_string();
+                    let path_str = shows_core::nas::shown(&path);
                     // A folder is added when a show's root is that folder, a
                     // folder of the same name, or inside it: a show that is
                     // one season of a series has its root in the series'
                     // folder (S:\Jellyfin\Shows\Fallout (2024)\Fallout - Season 2).
                     let is_added = existing_shows
                         .iter()
-                        .any(|s| folder_holds_show(&path, std::path::Path::new(&s.root_path)));
+                        .any(|s| folder_holds_show(&path_str, &s.root_path));
                     if !is_added {
                         unadded.push(path_str);
                     }
@@ -1612,6 +1616,9 @@ fn urlencoding_decode(s: &str) -> String {
 }
 
 fn list_drives() -> Vec<Value> {
+    if !cfg!(windows) {
+        return vec![json!({ "name": "S:", "path": "S:\\", "is_drive": true })];
+    }
     let mut drives = Vec::new();
     for c in b'A'..=b'Z' {
         let drive_root = format!("{}:\\", c as char);
@@ -1650,24 +1657,16 @@ fn is_hidden(path: &Path) -> bool {
 /// Whether a library folder already holds the show rooted at `root`: the root
 /// is the folder, has the folder's name (a show added from another drive), or
 /// lies inside it. Show roots are Windows paths, compared without case.
-fn folder_holds_show(folder: &Path, root: &Path) -> bool {
-    if let (Some(a), Some(b)) = (folder.file_name(), root.file_name())
-        && a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    {
-        return true;
-    }
-    let folder = folder
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let root = root.to_string_lossy().to_lowercase();
-    root == folder || root.starts_with(&format!("{folder}\\"))
+fn folder_holds_show(folder: &str, root: &str) -> bool {
+    let folder = folder.trim_end_matches('\\').to_lowercase();
+    let root = root.trim_end_matches('\\').to_lowercase();
+    let name = |path: &str| path.rsplit('\\').next().map(str::to_owned);
+    name(&folder) == name(&root) || root.starts_with(&format!("{folder}\\"))
 }
 
 fn read_directories(path: &str) -> std::io::Result<Vec<Value>> {
     let mut dirs = Vec::new();
-    let entries = std::fs::read_dir(path)?;
+    let entries = std::fs::read_dir(shows_core::nas::local(path))?;
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
@@ -1677,7 +1676,7 @@ fn read_directories(path: &str) -> std::io::Result<Vec<Value>> {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 dirs.push(json!({
                     "name": name,
-                    "path": p.to_string_lossy().to_string(),
+                    "path": shows_core::nas::shown(&p),
                 }));
             }
         }
@@ -1871,8 +1870,7 @@ mod tests {
 
     #[test]
     fn a_series_folder_holds_the_season_shows_inside_it() {
-        let holds =
-            |folder: &str, root: &str| folder_holds_show(Path::new(folder), Path::new(root));
+        let holds = folder_holds_show;
         let series = r"S:\Jellyfin\Shows\Fallout (2024)";
         assert!(holds(
             series,

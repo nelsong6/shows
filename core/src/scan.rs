@@ -91,7 +91,8 @@ fn natural_key(s: &str) -> Vec<Token> {
 /// Backslash-joined relative paths of video files under `root_path`,
 /// recursively, natural-sorted. Non-video files and extras folders are ignored.
 pub fn scan_episodes(root_path: &str) -> Vec<String> {
-    let root = Path::new(root_path);
+    let root = crate::nas::local(root_path);
+    let root = root.as_path();
     let mut found: Vec<String> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {

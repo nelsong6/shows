@@ -11,6 +11,7 @@ pub mod copier;
 pub mod engine;
 pub mod inbox;
 pub mod leaves;
+pub mod nas;
 pub mod ordering;
 pub mod pending;
 pub mod playlist;

@@ -2,7 +2,9 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
-    embed_resource::compile("resources.rc", embed_resource::NONE);
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+        embed_resource::compile("resources.rc", embed_resource::NONE);
+    }
     // A release embeds the React overlay (webserver.rs); a debug build serves it from Vite.
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         build_frontend();

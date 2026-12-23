@@ -10,13 +10,17 @@
 #![allow(dead_code)]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+#[cfg_attr(not(windows), path = "linux/audio_monitor.rs")]
 mod audio_monitor;
+#[cfg_attr(not(windows), path = "linux/window.rs")]
 mod compositor;
+#[cfg(windows)]
 mod gl;
 mod info;
 mod logging;
 mod mpv;
 mod player;
+#[cfg_attr(not(windows), path = "linux/update.rs")]
 mod update;
 mod webserver;
 
@@ -67,14 +71,20 @@ fn to_err(e: String) -> Box<dyn std::error::Error> {
     e.into()
 }
 
-/// `%APPDATA%\shows`.
+/// `%APPDATA%\shows`, or `~/.local/share/shows`.
 fn data_dir() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    let dir = std::path::Path::new(&base).join("shows");
+    let dir = if cfg!(windows) {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+        std::path::Path::new(&base).join("shows")
+    } else {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        std::path::Path::new(&home).join(".local/share/shows")
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
+#[cfg(windows)]
 /// `%LOCALAPPDATA%\shows\WebView2`: the overlay's browser data, machine-local and
 /// outside the release folder, which a Program Files install can't write.
 fn webview2_data_dir() -> std::path::PathBuf {
@@ -205,6 +215,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Single-instance guard. A second local copy would race the player + control
     // server and silently drop watch updates; refuse and focus the running one.
     // (Kernel cleans up the mutex on process exit; no CloseHandle needed.)
+    #[cfg(windows)]
     {
         use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
         use windows::Win32::System::Threading::CreateMutexW;
@@ -226,6 +237,15 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Elsewhere a locked file is the guard; the system drops the lock at exit.
+    #[cfg(not(windows))]
+    let guard = std::fs::File::create(data_dir().join("running.lock"))?;
+    #[cfg(not(windows))]
+    if guard.try_lock().is_err() {
+        log::warn!("another shows-desktop is already running; exiting");
+        return Ok(());
+    }
+
     let choice = Arc::new(PlaylistChoice::open(data_dir().join("playlist.txt")));
     // Every computer opens the NAS database directly. SQLite commit order is
     // authoritative; there is no independently-owned local database to merge.
@@ -236,7 +256,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let leaves = Arc::new(LeaveLog::for_database(
         &data_dir(),
         &shared_db_path,
-        std::env::var("COMPUTERNAME").unwrap_or_default(),
+        computer_name(),
     ));
     let inbox = Arc::new(Inbox::new(phone_inbox_dir(&shared_db_path)));
     log::info!("applying the phone's inbox at {}", inbox.dir().display());
@@ -523,12 +543,28 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// This computer's name, as the leaves it records carry it.
+fn computer_name() -> String {
+    if cfg!(windows) {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    } else {
+        std::fs::read_to_string("/etc/hostname")
+            .unwrap_or_default()
+            .trim()
+            .to_uppercase()
+    }
+}
+
 /// The NAS database every computer opens, or `SHOWS_SHARED_DB`'s.
 fn shared_db_path() -> String {
     std::env::var("SHOWS_SHARED_DB")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "S:\\shows.db".to_string())
+        .unwrap_or_else(|| {
+            shows_core::nas::local("S:\\shows.db")
+                .to_string_lossy()
+                .into_owned()
+        })
 }
 
 /// Where the phone's sends land: `shows-phone\inbox` beside the shared

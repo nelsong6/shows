@@ -167,10 +167,14 @@ pub struct RoundEntry {
 
 /// The local watching cache: every playlist's folder sits directly in it.
 fn watching_base() -> std::path::PathBuf {
-    std::path::PathBuf::from(
-        std::env::var("SHOWS_LOCAL_WATCHING_DIR")
-            .unwrap_or_else(|_| r"d:\downloads\Watching".to_string()),
-    )
+    if let Some(dir) = std::env::var_os("SHOWS_LOCAL_WATCHING_DIR") {
+        return dir.into();
+    }
+    if cfg!(windows) {
+        return r"d:\downloads\Watching".into();
+    }
+    std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
+        .join(".cache/shows/Watching")
 }
 
 /// `playlist`'s folder in the watching cache. Each playlist's round is cached in
@@ -1449,7 +1453,7 @@ impl Runner {
         let item = |entry: &RoundEntry| CopyItem {
             episode_id: entry.episode_id.clone(),
             show_name: entry.show_name.clone(),
-            source: std::path::PathBuf::from(&entry.nas_absolute_path),
+            source: crate::nas::local(&entry.nas_absolute_path),
             local: std::path::PathBuf::from(&entry.absolute_path),
         };
         log::info!(

@@ -640,6 +640,9 @@ pub fn partial_path(local: &Path) -> PathBuf {
 /// Whether the share or drive `path` is on answers, so a file not found on it
 /// is really not there rather than the NAS being away.
 fn share_answers(path: &Path) -> bool {
+    if !cfg!(windows) && path.starts_with(crate::nas::root()) {
+        return crate::nas::answers();
+    }
     path.ancestors()
         .filter(|a| !a.as_os_str().is_empty())
         .last()

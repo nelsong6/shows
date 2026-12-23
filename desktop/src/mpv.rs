@@ -108,7 +108,12 @@ impl Api {
     /// (never unloaded) so the resolved function pointers remain valid.
     pub fn load() -> Result<Arc<Api>, String> {
         unsafe {
-            let lib = libloading::Library::new("libmpv-2.dll").map_err(|e| e.to_string())?;
+            let name = if cfg!(windows) {
+                "libmpv-2.dll"
+            } else {
+                "libmpv.so.2"
+            };
+            let lib = libloading::Library::new(name).map_err(|e| e.to_string())?;
             macro_rules! sym {
                 ($name:literal) => {
                     *lib.get(concat!($name, "\0").as_bytes())
@@ -175,7 +180,14 @@ impl Handle {
         // empty room never plays on its own.
         h.set_option("pause", "yes");
         h.set_option("keep-open", "no");
-        h.set_option("hwdec", "no");
+        h.set_option(
+            "hwdec",
+            if cfg!(windows) {
+                "no"
+            } else {
+                "auto-copy-safe"
+            },
+        );
         let r = unsafe { (h.api.initialize)(h.ctx) };
         if r < 0 {
             return Err(format!("mpv_initialize failed: {r}"));
