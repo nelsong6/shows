@@ -17,6 +17,9 @@ mod compositor;
 #[cfg(windows)]
 mod gl;
 mod info;
+#[cfg(not(windows))]
+#[path = "linux/locks.rs"]
+mod locks;
 mod logging;
 mod mpv;
 mod player;
@@ -173,6 +176,12 @@ fn inbox_status(inbox: &Inbox) -> serde_json::Value {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(not(windows))]
+    if let Err(e) = locks::install() {
+        eprintln!("shows: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+
     // Logging: the estate's log line (logging.rs). Dev → stderr, so `cargo run`
     // shows it live; release → `%APPDATA%\shows\shows.log`, which log-ship
     // sends to the NAS. Release has no console, so stderr would be dropped.
