@@ -1,9 +1,9 @@
 //! The playlist this computer plays, chosen in the overlay or from the remote.
 //!
 //! The choice belongs to the computer, not the library, so it lives in a file
-//! beside the pending-watch list rather than in the shared database: the TV and
-//! the desk can play different playlists at once. A computer that has never
-//! chosen plays the first playlist by name.
+//! beside the pending-watch list rather than in the shared database. One device
+//! leads at a time, and one that takes the lead takes the leader's playlist as its
+//! choice. The first by name is only for a house that has played nothing yet.
 
 use std::io;
 use std::path::PathBuf;

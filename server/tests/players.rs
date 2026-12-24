@@ -684,3 +684,52 @@ fn a_pc_hears_of_a_take_over_by_itself_and_stops() {
     down.until("downstairs plays on", |p| !p.screen.paused() && p.time() == 312.0);
     assert_eq!(up.runner.lead_status()["device"], "downstairs");
 }
+
+#[test]
+fn taking_the_lead_takes_the_leaders_playlist_too() {
+    for paused in [false, true] {
+        let house = house();
+        let up = house.pc("upstairs", "morning");
+        up.runner.play();
+        up.play_to(300.0);
+        up.runner.beat();
+        let first = up.episode();
+        // Chose another playlist once, and never this one.
+        let down = house.pc("downstairs", "evening");
+        assert_eq!(down.episode(), first);
+        if paused {
+            up.runner.pause();
+            assert!(down.runner.play().ok());
+        } else {
+            up.play_to(312.0);
+            assert!(down.runner.take_over().ok());
+        }
+        down.until("downstairs plays on", |p| !p.screen.paused() && p.time() >= 300.0);
+        assert_eq!(down.episode(), first, "paused: {paused}");
+        // And it stays there: a later look at the library doesn't go by the old choice.
+        down.reloads(|r| r.reload_round());
+        assert_eq!(down.episode(), first, "paused: {paused}");
+        assert_eq!(down.runner.playlist().as_deref(), Some("morning"));
+        // Another can still be chosen there.
+        down.reloads(|r| r.select_playlist("evening"));
+        assert_eq!(down.runner.playlist().as_deref(), Some("evening"));
+    }
+}
+
+#[test]
+fn a_pause_while_an_episode_loads_holds() {
+    let house = house();
+    let up = house.pc("upstairs", "evening");
+    up.runner.play();
+    up.play_to(300.0);
+    up.runner.beat();
+    let down = house.pc("downstairs", "evening");
+    up.play_to(312.0);
+    up.runner.beat();
+    down.reloads(|r| {
+        assert!(r.take_over().ok());
+        r.pause()
+    });
+    down.until("the episode is in", |p| p.time() == 312.0);
+    assert!(down.screen.paused());
+}

@@ -24,6 +24,8 @@ Tests: beside each, and `server/tests/players.rs`, which runs whole players agai
 - **L5. Taking over is a handover.** The device taken over from pauses, says who took over, and
   hands in its exact spot, for which the new one waits up to 1.5 seconds (the service takes it
   for 3). It doesn't follow by itself after that: pressing play there is L3 or L4 again.
+- **L5a. The playlist comes along.** A device that takes the lead goes on in home's playlist and
+  keeps it as its own, whatever it had chosen before. Choosing another is done on the leader.
 - **L6. A quiet leader can be replaced, by play alone.** A leader not heard from for 15 seconds
   (asleep, frozen, cut off) loses the lead to the next device that presses play, without a
   question. A device that only opens, or finds the service again, follows it: the quiet one may

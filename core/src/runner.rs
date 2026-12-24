@@ -959,6 +959,8 @@ impl Runner {
     }
 
     pub fn pause(&self) -> ControlOutcome {
+        // Also what is still loading, to play once it has.
+        self.play_on_load.store(false, Ordering::SeqCst);
         self.player.set_pause(true);
         self.beat();
         ControlOutcome::applied("paused", "paused")
@@ -1014,8 +1016,16 @@ impl Runner {
         })
     }
 
+    /// What is loaded is home's place. The playlist it came with is this device's
+    /// from here on, or its next round would come from an older choice.
     fn caught_up(&self) {
         if let Some(home) = &self.home {
+            if let Some(name) = self.playlist().filter(|name| {
+                home.behind() && self.choice.get().as_ref() != Some(name)
+            }) && let Err(e) = self.choice.save(&name)
+            {
+                log::warn!("the playlist {name} could not be kept as the choice: {e}");
+            }
             home.caught_up();
         }
     }
@@ -1278,12 +1288,16 @@ impl Runner {
     /// This computer's chosen playlist, or the first by name when it has never
     /// chosen one.
     fn resolve_playlist(&self) -> DbResult<Option<String>> {
-        // A device that follows is on the leader's playlist; its own choice
-        // stays saved for when it doesn't.
+        // A device that follows is on the leader's playlist, and so is one that
+        // just took the lead: what it plays on from is home's place, not the
+        // playlist chosen here once.
         let followed = match self.replica.offline() {
             // Offline there is one, the one the note was of.
             Some(db) => db.playlists()?.into_iter().next(),
-            None => self.home().and_then(|h| h.followed_playlist()),
+            None => self.home().and_then(|h| match h.behind() {
+                true => h.place().map(|p| p.playlist),
+                false => h.followed_playlist(),
+            }),
         };
         let playlist = match followed {
             Some(playlist) => Some(playlist),
