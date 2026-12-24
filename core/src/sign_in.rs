@@ -1,81 +1,50 @@
 //! How a PC proves to the Shows service which one it is.
 //!
-//! Shows on each PC has an OpenBao device of its own, `<pc>-shows`, which may ask
-//! for the Shows service's token and nothing else (nelsong6/openbao). Its key is a
-//! file only this user can read, made the first time; its public half is
-//! registered in that repository. The token lasts minutes and is held in memory.
+//! Shows has no key of its own. It signs in to OpenBao as the PC, with the one key
+//! the PC has for everything (nelsong6/openbao, `pc/admin.sh --as pc key`): made in
+//! its security chip, which alone can use it. The PC's token is swapped at once for
+//! the Shows service's own and given back; that one lasts minutes and is held in memory.
 
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use p256::SecretKey;
-use p256::elliptic_curve::rand_core::OsRng;
-use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 
 use crate::service::Token;
 
 const OPENBAO: &str = "https://bao.home.romaine.life";
-/// Ends the name of Shows' own device on a PC.
-pub const DEVICE_SUFFIX: &str = "-shows";
+
+/// Signs a message with the PC's key: ES256, r and s of 32 bytes each.
+type Sign = Box<dyn Fn(&[u8]) -> Result<[u8; 64], String> + Send + Sync>;
 
 pub struct SignIn {
     device: String,
-    key: PathBuf,
+    sign: Sign,
     openbao: String,
     token: Mutex<Option<(String, Instant)>>,
 }
 
 impl SignIn {
-    /// `key` is the file the key is kept in; it is made when first needed.
-    pub fn new(computer: &str, key: PathBuf) -> SignIn {
+    /// `keys` is the folder with the PC's key, `pc.pub` and `pc.priv`, sealed by its chip.
+    pub fn new(computer: &str, keys: PathBuf) -> SignIn {
+        SignIn::signing(computer, Box::new(move |said| chip_signs(&keys, said)))
+    }
+
+    fn signing(computer: &str, sign: Sign) -> SignIn {
         SignIn {
-            device: format!("{}{DEVICE_SUFFIX}", computer.to_lowercase()),
-            key,
+            device: computer.to_lowercase(),
+            sign,
             openbao: OPENBAO.into(),
             token: Mutex::new(None),
         }
     }
 
-    #[cfg(test)]
-    fn at(mut self, openbao: String) -> SignIn {
-        self.openbao = openbao;
-        self
-    }
-
-    pub fn device(&self) -> &str {
-        &self.device
-    }
-
-    /// The public half, to register this PC with.
-    pub fn public_key(&self) -> Result<String, String> {
-        self.secret()?
-            .public_key()
-            .to_public_key_pem(LineEnding::LF)
-            .map_err(|e| e.to_string())
-    }
-
     pub fn into_token(self) -> Token {
         Box::new(move || self.token().map(Some))
-    }
-
-    fn secret(&self) -> Result<SecretKey, String> {
-        let at = |e: String| format!("the key {}: {e}", self.key.display());
-        match std::fs::read_to_string(&self.key) {
-            Ok(pem) => SecretKey::from_pkcs8_pem(&pem).map_err(|e| at(e.to_string())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let made = SecretKey::random(&mut OsRng);
-                let pem = made
-                    .to_pkcs8_pem(LineEnding::LF)
-                    .map_err(|e| at(e.to_string()))?;
-                write_private(&self.key, pem.as_bytes()).map_err(|e| at(e.to_string()))?;
-                Ok(made)
-            }
-            Err(e) => Err(at(e.to_string())),
-        }
     }
 
     /// A token good for at least another minute.
@@ -91,12 +60,10 @@ impl SignIn {
             "aud": OPENBAO, "iss": "home-device", "sub": self.device,
             "iat": now, "exp": now + 120, "jti": uuid::Uuid::new_v4().to_string(),
         });
-        let pem = self
-            .secret()?
-            .to_pkcs8_pem(LineEnding::LF)
-            .map_err(|e| e.to_string())?;
-        let key = EncodingKey::from_ec_pem(pem.as_bytes()).map_err(|e| e.to_string())?;
-        let jwt = encode(&Header::new(Algorithm::ES256), &said, &key).map_err(|e| e.to_string())?;
+        let part = |v: &Value| BASE64_URL_SAFE_NO_PAD.encode(v.to_string());
+        let said = format!("{}.{}", part(&json!({"alg": "ES256", "typ": "JWT"})), part(&said));
+        let signature = (self.sign)(said.as_bytes())?;
+        let jwt = format!("{said}.{}", BASE64_URL_SAFE_NO_PAD.encode(signature));
 
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
@@ -122,7 +89,16 @@ impl SignIn {
                 .get(format!("{}/v1/identity/oidc/token/shows", self.openbao))
                 .header("X-Vault-Token", client)
                 .call(),
-        )?;
+        );
+        // The PC's token may do far more than Shows needs, so it isn't left to run out.
+        if let Err(e) = agent
+            .post(format!("{}/v1/auth/token/revoke-self", self.openbao))
+            .header("X-Vault-Token", client)
+            .send_empty()
+        {
+            log::warn!("the PC's token wasn't given back, and ends in minutes: {e}");
+        }
+        let given = given?;
         let token = given["data"]["token"]
             .as_str()
             .ok_or_else(|| format!("OpenBao gave {} no token: {}", self.device, given["errors"]))?
@@ -133,27 +109,95 @@ impl SignIn {
     }
 }
 
-/// A new file only this user can read, whole or not there at all.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// Has the chip sign, as `pc/admin.sh` does: its parent key is made anew from the
+/// chip's own seed, always the same one, and nothing is left in the chip.
+fn chip_signs(keys: &Path, said: &[u8]) -> Result<[u8; 64], String> {
+    let (public, private) = (keys.join("pc.pub"), keys.join("pc.priv"));
+    if !private.exists() {
+        return Err(format!("this PC has no sign-in yet ({})", private.display()));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let temporary = path.with_extension("tmp");
-    let mut file = options.open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temporary, path)
+    let work = std::env::temp_dir().join(format!("shows-sign-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&work).map_err(|e| format!("signing in: {e}"))?;
+    let signed = (|| {
+        let (parent, key) = (work.join("parent"), work.join("key"));
+        let (message, signature) = (work.join("said"), work.join("signature"));
+        std::fs::write(&message, said).map_err(|e| format!("signing in: {e}"))?;
+        // Spelled out as there: another template is another parent, under which the key doesn't load.
+        let attributes =
+            "fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|restricted|decrypt";
+        tpm2(
+            Command::new("tpm2_createprimary")
+                .args(["-Q", "-C", "o", "-g", "sha256", "-G", "ecc256:aes128cfb", "-a", attributes])
+                .arg("-c")
+                .arg(&parent),
+        )?;
+        tpm2(
+            Command::new("tpm2_load")
+                .arg("-Q")
+                .arg("-C")
+                .arg(&parent)
+                .arg("-u")
+                .arg(&public)
+                .arg("-r")
+                .arg(&private)
+                .arg("-c")
+                .arg(&key),
+        )?;
+        tpm2(
+            Command::new("tpm2_sign")
+                .arg("-Q")
+                .arg("-c")
+                .arg(&key)
+                .args(["-g", "sha256", "-s", "ecdsa", "-f", "plain", "-o"])
+                .arg(&signature)
+                .arg(&message),
+        )?;
+        let der = std::fs::read(&signature).map_err(|e| format!("signing in: {e}"))?;
+        raw_signature(&der).ok_or_else(|| "the chip's signature isn't one of P-256".to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    signed
+}
+
+fn tpm2(command: &mut Command) -> Result<(), String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let out = command
+        .env("TPM2TOOLS_TCTI", "device:/dev/tpmrm0")
+        .output()
+        .map_err(|e| format!("{name}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    Err(format!("{name}: {}", said.lines().last().unwrap_or("failed")))
+}
+
+/// The tools give r and s as DER, a sequence of two integers; a JWT has them bare.
+fn raw_signature(der: &[u8]) -> Option<[u8; 64]> {
+    let mut rest = der.strip_prefix(&[0x30])?.get(1..)?;
+    let mut raw = [0; 64];
+    for half in raw.chunks_exact_mut(32) {
+        let (&length, after) = rest.strip_prefix(&[0x02])?.split_first()?;
+        let mut number = after.get(..length as usize)?;
+        rest = &after[length as usize..];
+        while let Some((0, less)) = number.split_first() {
+            number = less;
+        }
+        half.get_mut(32usize.checked_sub(number.len())?..)?
+            .copy_from_slice(number);
+    }
+    rest.is_empty().then_some(raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::pkcs8::{EncodePublicKey, LineEnding};
 
     /// An OpenBao that answers a login and a token, checking the login's
     /// signature against the registered half.
@@ -161,7 +205,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let served = std::thread::spawn(move || {
-            for at in 0..logins * 2 {
+            for at in 0..logins * 3 {
                 let (socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(socket);
                 let (mut head, mut length) = (String::new(), 0);
@@ -178,17 +222,21 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let answer = if at % 2 == 0 {
-                    assert!(head.starts_with("POST /v1/auth/device-den-shows/login "));
+                let answer = if at % 3 == 0 {
+                    assert!(head.starts_with("POST /v1/auth/device-den/login "));
                     let body: Value = serde_json::from_slice(&body).unwrap();
-                    let mut check = jsonwebtoken::Validation::new(Algorithm::ES256);
+                    let mut check = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
                     check.set_audience(&[OPENBAO]);
                     check.set_issuer(&["home-device"]);
-                    check.sub = Some("den-shows".into());
+                    check.sub = Some("den".into());
                     let key = jsonwebtoken::DecodingKey::from_ec_pem(public.as_bytes()).unwrap();
                     jsonwebtoken::decode::<Value>(body["jwt"].as_str().unwrap(), &key, &check)
                         .unwrap();
                     json!({"auth": {"client_token": "client"}})
+                } else if at % 3 == 2 {
+                    assert!(head.starts_with("POST /v1/auth/token/revoke-self "));
+                    assert!(head.to_lowercase().contains("x-vault-token: client"));
+                    json!({})
                 } else {
                     assert!(head.starts_with("GET /v1/identity/oidc/token/shows "));
                     assert!(head.to_lowercase().contains("x-vault-token: client"));
@@ -207,23 +255,45 @@ mod tests {
         (address, served)
     }
 
+    fn key() -> (String, Sign) {
+        let key = SigningKey::random(&mut OsRng);
+        let public = key.verifying_key().to_public_key_pem(LineEnding::LF).unwrap();
+        let sign = move |said: &[u8]| {
+            let signature: Signature = key.sign(said);
+            raw_signature(signature.to_der().as_bytes()).ok_or_else(|| "not raw".to_string())
+        };
+        (public, Box::new(sign))
+    }
+
     #[test]
-    fn a_pc_signs_in_with_its_own_key_and_reuses_the_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("key.pem");
-        let public = SignIn::new("DEN", file.clone()).public_key().unwrap();
-        // The key outlives the run that made it.
-        assert_eq!(SignIn::new("den", file.clone()).public_key().unwrap(), public);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+    fn shows_signs_in_as_the_pc_gives_its_token_back_and_reuses_shows_own() {
+        let (public, sign) = key();
         let (address, served) = openbao(public, 1);
-        let token = SignIn::new("den", file).at(address).into_token();
+        let mut sign_in = SignIn::signing("DEN", sign);
+        sign_in.openbao = address;
+        let token = sign_in.into_token();
         assert_eq!(token().unwrap().as_deref(), Some("for-shows"));
         assert_eq!(token().unwrap().as_deref(), Some("for-shows"));
         served.join().unwrap();
+    }
+
+    #[test]
+    fn a_signature_comes_out_bare_whatever_its_numbers_lengths() {
+        let key = SigningKey::random(&mut OsRng);
+        // Enough that some numbers have a leading zero, or lack a byte.
+        for n in 0..2000u32 {
+            let signature: Signature = key.sign(&n.to_be_bytes());
+            let raw = raw_signature(signature.to_der().as_bytes()).unwrap();
+            assert_eq!(raw[..], signature.to_bytes()[..]);
+        }
+        assert!(raw_signature(b"").is_none());
+        assert!(raw_signature(&[0x30, 4, 2, 9, 1, 1]).is_none());
+    }
+
+    #[test]
+    fn a_pc_without_its_key_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = SignIn::new("den", dir.path().into()).token().unwrap_err();
+        assert!(said.contains("no sign-in yet"), "{said}");
     }
 }

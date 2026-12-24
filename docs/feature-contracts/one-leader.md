@@ -58,8 +58,10 @@ Tests: beside each, and `server/tests/players.rs`, which runs whole players agai
 ## Signing in
 
 - **L15.** A device proves who it is with a token OpenBao signs for the service (audience
-  `shows`), whose `device` claim is the name others see. Each PC's Shows has an OpenBao device of
-  its own, `<pc>-shows`, that may ask for that token and nothing else.
+  `shows`), whose `device` claim is the name others see. Shows on a PC signs in as
+  the PC, with the one key the PC has, and keeps no key of its own; the PC's token is given back
+  as soon as the service's is there. The phone's Shows is `phone-shows`, since Android ties a key
+  to one app.
 
 ## A device that keeps its own copy
 

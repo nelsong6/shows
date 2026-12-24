@@ -36,10 +36,9 @@ the same way. See [Shows Remote](shows-remote.md).
 ## Signing in to the service
 
 The library is the Shows service's (`https://shows.home.romaine.life`), which lets in only
-devices OpenBao knows. `shows-desktop device-key` prints this PC's device name,
-`<pc>-shows`, and its public key, making the key the first time. Put them in
-nelsong6/openbao as `tofu/setup/devices/<pc>-shows.{json,pem}` and apply them there
-(`pc/apply.sh device/<pc>-shows`). Until then the player says it can't reach home.
+devices OpenBao knows. Shows brings no key of its own: it signs in as the PC, with the PC's
+one key (nelsong6/openbao, README, "A Linux PC's own sign-in"), which needs `tpm2-tools` and
+its user in the group `tss`. Until the PC has that, the player says it can't reach home.
 
 ## File Cache Check
 

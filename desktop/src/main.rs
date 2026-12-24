@@ -219,13 +219,6 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("mark-watched") {
         return mark_watched(&args[1..]);
     }
-    // `shows-desktop device-key` prints this PC's name for the Shows service and the
-    // public half of its key, made the first time, to register it with.
-    if args.first().map(String::as_str) == Some("device-key") {
-        let sign_in = sign_in();
-        println!("{}\n{}", sign_in.device(), sign_in.public_key()?);
-        return Ok(());
-    }
     // `shows-desktop update <current>`: at-update's hand-off (update.rs). It closes the
     // running player, so it runs before the guard.
     if args.first().map(String::as_str) == Some("update") {
@@ -591,9 +584,10 @@ fn computer_name() -> String {
     }
 }
 
-/// Shows' own OpenBao device on this PC.
+/// The PC's own sign-in to OpenBao.
 fn sign_in() -> SignIn {
-    SignIn::new(&computer_name(), data_dir().join("device-key.pem"))
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    SignIn::new(&computer_name(), std::path::PathBuf::from(home).join(".config/openbao"))
 }
 
 /// The Shows service, or the one `SHOWS_SERVICE` names. One on this computer is a

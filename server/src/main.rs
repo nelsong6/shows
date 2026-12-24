@@ -11,7 +11,6 @@ use std::net::SocketAddr;
 use axum::http::HeaderMap;
 use shows_core::remote_token::TokenChecker;
 use shows_core::replica::Replica;
-use shows_core::sign_in::DEVICE_SUFFIX;
 use shows_server::{Shows, SignIn, routes};
 
 struct Stderr;
@@ -42,8 +41,8 @@ fn by_token() -> SignIn {
             .ok_or("no token")?;
         checker.claims(token)?["device"]
             .as_str()
-            // `den-shows` is Shows on den: people know it as den.
-            .map(|d| d.strip_suffix(DEVICE_SUFFIX).unwrap_or(d))
+            // A PC is itself; the phone's Shows is `phone-shows`, and people know it as phone.
+            .map(|d| d.strip_suffix("-shows").unwrap_or(d))
             .filter(|d| !d.is_empty())
             .map(str::to_string)
             .ok_or_else(|| "the token names no device".into())
