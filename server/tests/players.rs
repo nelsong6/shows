@@ -268,6 +268,47 @@ fn taking_over_plays_from_the_exact_spot_and_back_again() {
     assert!(matches!(down.home.standing(), Standing::Following { .. }));
 }
 
+struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The window's own timer reports the place, and a reload wakes it at once.
+#[test]
+fn a_pc_taking_over_never_reports_its_own_old_spot() {
+    let house = house();
+    let up = house.pc("upstairs", "evening");
+    let down = house.pc("downstairs", "evening");
+    let (mut leader, mut other) = (&up, &down);
+    leader.runner.play();
+    for turn in 1..=20 {
+        let left = f64::from(turn) * 50.0;
+        leader.play_to(left);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    other.runner.beat();
+                }
+            });
+            s.spawn(|| {
+                leader.until("the leader hears", |p| {
+                    p.hears();
+                    p.screen.paused()
+                })
+            });
+            // Ends the timer when this fails too.
+            let _stop = Stop(&done);
+            assert!(other.runner.take_over().ok());
+            other.until("it plays on", |p| !p.screen.paused() && p.time() == left);
+        });
+        std::mem::swap(&mut leader, &mut other);
+    }
+}
+
 #[test]
 fn a_pc_cut_off_plays_on_and_sends_what_it_watched_if_nobody_took_over() {
     let house = house();

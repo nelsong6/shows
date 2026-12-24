@@ -478,6 +478,9 @@ pub struct Runner {
     /// The version of home's place the loaded round was read at. Behind
     /// [`Home::version`], this window is stale and catches up before it plays.
     loaded_version: AtomicU64,
+    /// This device is taking the lead and hasn't loaded home's place yet. What
+    /// is still loaded is its own old spot, so no place is reported meanwhile.
+    catching_up: AtomicBool,
     /// Play was pressed on a stale window: unpause once it has caught up.
     play_on_load: AtomicBool,
     /// Another device took the lead while this one was cut off. What it played
@@ -593,6 +596,7 @@ impl Runner {
             revision_seen: Mutex::new(None),
             home: None,
             loaded_version: AtomicU64::new(0),
+            catching_up: AtomicBool::new(false),
             play_on_load: AtomicBool::new(false),
             apart: AtomicBool::new(false),
             unsettled: AtomicBool::new(false),
@@ -944,6 +948,7 @@ impl Runner {
     /// Play was pressed. Nothing starts here while another device is playing,
     /// or while the service can't say.
     pub fn play(&self) -> ControlOutcome {
+        self.catch_up_first();
         match self.home().map(|h| h.play()) {
             None | Some(Play::Go) => self.start_playing(),
             Some(refused) => self.not_played(refused),
@@ -965,8 +970,10 @@ impl Runner {
         let Some(home) = self.home() else {
             return self.start_playing();
         };
-        let handing_over = matches!(home.standing(), Standing::Following { playing: true, .. });
+        // Asked now: only a leader that is playing has a newer spot to hand over.
+        let handing_over = !home.leads() && home.look().is_ok_and(|now| now.playing);
         let before = home.version();
+        self.catch_up_first();
         match home.take_over() {
             Play::Go => {}
             refused => return self.not_played(refused),
@@ -980,7 +987,16 @@ impl Runner {
         self.start_playing()
     }
 
+    /// Before asking for the lead: from here until home's place is loaded, or
+    /// found to be the one already loaded, this device has no place to report.
+    fn catch_up_first(&self) {
+        if self.home().is_some_and(|h| !h.leads()) {
+            self.catching_up.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn not_played(&self, refused: Play) -> ControlOutcome {
+        self.catching_up.store(false, Ordering::SeqCst);
         match refused {
             Play::Ask(device) => {
                 ControlOutcome::noop("playing_elsewhere", format!("playing on {device}"))
@@ -996,6 +1012,7 @@ impl Runner {
             self.play_on_load.store(true, Ordering::SeqCst);
             return self.reload_round();
         }
+        self.catching_up.store(false, Ordering::SeqCst);
         self.player.set_pause(false);
         ControlOutcome::applied("playing", "playing")
     }
@@ -1012,6 +1029,7 @@ impl Runner {
         if home.leads() {
             return None;
         }
+        self.catch_up_first();
         match home.play() {
             Play::Go if self.is_stale() => {
                 self.reload_round();
@@ -1020,7 +1038,10 @@ impl Runner {
                     "caught up with where you left off; try again from here",
                 ))
             }
-            Play::Go => None,
+            Play::Go => {
+                self.catching_up.store(false, Ordering::SeqCst);
+                None
+            }
             refused => Some(self.not_played(refused)),
         }
     }
@@ -1032,8 +1053,15 @@ impl Runner {
         let Some(home) = self.home() else {
             return;
         };
-        let place = self.place();
-        match home.beat(place.clone(), !self.player.paused()) {
+        let mut place = None;
+        let read = || {
+            if !self.catching_up.load(Ordering::SeqCst) {
+                place = self.place();
+            }
+            place.clone()
+        };
+        match home.beat_from(read, !self.player.paused()) {
+            Beat::Kept if self.catching_up.load(Ordering::SeqCst) => {}
             Beat::Kept => {
                 self.loaded_version.store(home.version(), Ordering::SeqCst);
                 self.remember(place.or_else(|| home.place()));
@@ -1694,6 +1722,7 @@ impl Runner {
             Err(_) => None,
         };
         self.note_due.store(true, Ordering::SeqCst);
+        self.catching_up.store(false, Ordering::SeqCst);
         if self.play_on_load.swap(false, Ordering::SeqCst) {
             self.player.set_pause(false);
         }

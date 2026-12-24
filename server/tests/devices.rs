@@ -7,7 +7,7 @@ use shows_core::leader::{Answer, Place, Reported};
 use shows_core::replica::Replica;
 use shows_core::service::{CallError, Service};
 use shows_core::home::{Beat, Home as Device, Now, Play, Standing};
-use shows_server::{Shows, routes};
+use shows_server::{Marked, Shows, routes};
 
 struct Home {
     address: String,
@@ -298,4 +298,127 @@ fn with_no_service_play_waits_for_a_choice() {
     assert_eq!(alone.open(), Standing::Away);
     assert_eq!(alone.play(), Play::Away);
     assert_eq!(alone.standing(), Standing::Away);
+}
+
+fn watched(show: &str, episode: &str) -> Value {
+    json!({"kind": "watched", "show_id": show, "episode_id": episode, "playlist": "p",
+           "watched_at": "2026-12-24T20:00:00Z"})
+}
+
+fn is_watched(s: &Service, episode: &str) -> bool {
+    let shows: Vec<Value> = s.call("all_shows", ()).unwrap();
+    let mut episodes = shows.iter().flat_map(|s| s["episodes"].as_array().unwrap());
+    let found = episodes.find(|e| e["id"] == episode).unwrap();
+    !found["watched_at"].is_null()
+}
+
+fn show_of(s: &Service) -> String {
+    let shows: Vec<Value> = s.call("all_shows", ()).unwrap();
+    shows[0]["id"].as_str().unwrap().to_string()
+}
+
+fn now(s: &Service) -> Now {
+    s.post("/now", &Value::Null).unwrap()
+}
+
+#[test]
+fn a_phone_away_comes_home_by_itself_only_if_home_has_not_moved() {
+    let home = home();
+    let (pc, phone) = (home.service("pc"), home.service("phone"));
+    lead(&pc, "play");
+    let ids = round(&pc);
+    let term = pc.term();
+    report(&pc, term, &ids[0], 40.0);
+    let left = now(&phone).version;
+    let show = show_of(&pc);
+
+    // The computer still plays: nothing is written, though no place changed.
+    let send = |body: Value| -> Marked { phone.post("/marks", &body).unwrap() };
+    let mine = json!({"by": "unmoved", "version": left, "entries": [watched(&show, &ids[0])],
+        "place": {"playlist": "p", "episode_id": ids[1], "position": 70.0}});
+    assert!(matches!(send(mine.clone()), Marked::MovedOn { .. }));
+    assert!(!is_watched(&pc, &ids[0]));
+
+    let _: Value = pc.post("/lead", &json!({"ask": "close", "term": term})).unwrap();
+    assert!(matches!(send(mine.clone()), Marked::Added { .. }));
+    assert!(is_watched(&pc, &ids[0]));
+    let place = now(&pc).place.unwrap();
+    assert_eq!((place.episode_id, place.position), (ids[1].clone(), 70.0));
+    assert!(!now(&pc).playing);
+
+    // The same again, as after an answer that never came: home is past `left` now.
+    assert!(matches!(send(mine), Marked::MovedOn { .. }));
+}
+
+#[test]
+fn what_is_chosen_for_a_phone_home_moved_on_from_is_what_happens() {
+    let home = home();
+    let (pc, phone) = (home.service("pc"), home.service("phone"));
+    lead(&pc, "play");
+    let ids = round(&pc);
+    report(&pc, pc.term(), &ids[1], 40.0);
+    let show = show_of(&pc);
+    let place = json!({"playlist": "p", "episode_id": ids[1], "position": 70.0});
+
+    let kept: Marked = phone
+        .post("/marks", &json!({"by": "add_watched", "place": place, "entries": [
+            watched(&show, &ids[0]),
+            {"kind": "stopped", "show_id": show, "episode_id": ids[1], "playlist": "p",
+             "position": 70.0, "stopped_at": "2026-12-24T21:00:00Z"},
+        ]}))
+        .unwrap();
+    assert!(matches!(kept, Marked::Added { .. }));
+    assert!(is_watched(&pc, &ids[0]));
+    assert_eq!(resume(&pc, &ids[1]), Some(40.0));
+    assert_eq!(now(&pc).leader.as_deref(), Some("pc"));
+
+    let moved: Marked = phone
+        .post("/marks", &json!({"by": "use_this_spot", "place": place, "entries": []}))
+        .unwrap();
+    assert!(matches!(moved, Marked::Added { .. }));
+    assert_eq!(resume(&pc, &ids[1]), Some(70.0));
+    assert_eq!(now(&pc).leader.as_deref(), Some("phone"));
+    assert!(!now(&pc).playing);
+}
+
+#[test]
+fn a_leading_phone_marks_and_a_replaced_one_does_not() {
+    let home = home();
+    let (pc, phone) = (home.service("pc"), home.service("phone"));
+    lead(&pc, "open");
+    let ids = round(&pc);
+    let show = show_of(&pc);
+    lead(&phone, "play");
+    let mark = |episode: &str| -> Marked {
+        phone
+            .post("/marks", &json!({"by": "term", "term": phone.term(), "entries": [watched(&show, episode)],
+                "round": [[ids[1], show, 0, "pending"]],
+                "place": {"playlist": "p", "episode_id": ids[1], "position": 0.0}}))
+            .unwrap()
+    };
+    assert!(matches!(mark(&ids[0]), Marked::Added { .. }));
+    assert!(now(&pc).playing);
+    lead(&pc, "take_over");
+    assert!(matches!(mark(&ids[1]), Marked::MovedOn { .. }));
+    assert!(!is_watched(&pc, &ids[1]));
+}
+
+#[test]
+fn a_copy_of_the_library_is_whole() {
+    let home = home();
+    let pc = home.service("pc");
+    lead(&pc, "play");
+    round(&pc);
+    let take = |token: &str| {
+        ureq::get(format!("{}/library", home.address))
+            .header("Authorization", token)
+            .call()
+    };
+    let bytes = take("Bearer phone").unwrap().body_mut().read_to_vec().unwrap();
+    let file = home._dir.path().join("copy.db");
+    std::fs::write(&file, bytes).unwrap();
+    let copy = Replica::open_read_only(file.to_str().unwrap()).unwrap();
+    copy.quick_check().unwrap();
+    assert_eq!(copy.all_shows().unwrap()[0].episodes.len(), 2);
+    assert!(take("").is_err());
 }

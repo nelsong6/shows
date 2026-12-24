@@ -4,12 +4,16 @@
 //! - `POST /lead`: open, play, take over, report or close ([`shows_core::leader`]).
 //! - `POST /now`: who leads and where. Sent what the device saw last, it answers
 //!   when that has changed, or after a few seconds if it hasn't.
+//! - `POST /marks`: what a device that keeps its own marks (the phone) watched, if
+//!   home is still as that device left it, or as its person chose.
+//! - `GET /library`: a whole copy of the library, for the phone's rounds away from home.
 //! - `GET /health`: whether the library can be read; the only one with no sign-in.
 //!
 //! A place is written only for the current leader, whichever way it arrives, and
 //! the check and the write happen under one lock. Nothing else opens the
 //! database, so there is no other lock to be left behind.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,11 +21,12 @@ use axum::extract::{Json, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shows_core::calls::{self, PLACE_CALLS};
 use shows_core::home::Now;
-use shows_core::leader::{LEASE_MS, Leadership, Place, Reported};
+use shows_core::inbox::{self, Entry};
+use shows_core::leader::{Answer, LEASE_MS, Leadership, Place, Reported};
 use shows_core::replica::Replica;
 use shows_core::service::Reply;
 use tokio::sync::watch;
@@ -58,6 +63,41 @@ enum Lead {
     },
 }
 
+/// By what right marks are written.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+enum By {
+    /// The device leads, under `term`.
+    Term { term: u64 },
+    /// "Check home": only if no place has changed since `version` and nobody else plays.
+    Unmoved { version: u64 },
+    /// Chosen once home had moved on: add what was watched, leave home's spot.
+    AddWatched,
+    /// Chosen likewise: add it, and move home to this device's spot.
+    UseThisSpot,
+}
+
+#[derive(Debug, Deserialize)]
+struct Marks {
+    #[serde(flatten)]
+    by: By,
+    entries: Vec<Entry>,
+    /// The round this device is in, where it isn't home's: episode, show, play order, state.
+    #[serde(default)]
+    round: Option<Vec<(String, String, i32, String)>>,
+    #[serde(default)]
+    place: Option<Place>,
+}
+
+/// What came of [`Marks`].
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "marks", rename_all = "snake_case")]
+pub enum Marked {
+    Added { version: u64 },
+    /// Nothing was written: home is at `now`.
+    MovedOn { now: Now },
+}
+
 pub struct Shows {
     db: Replica,
     lead: Mutex<Leadership>,
@@ -86,18 +126,22 @@ impl Shows {
         self.lead.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Tell every device, if anything it can see has changed.
-    fn publish(&self) {
-        let lead = self.lead();
+    /// What devices are told of `lead`.
+    fn seen(&self, lead: &Leadership) -> Now {
         let live = lead.leader().filter(|l| millis() - l.seen_at <= LEASE_MS);
-        let now = Now {
+        Now {
             leader: live.map(|l| l.device.clone()),
             term: lead.term(),
             playing: live.is_some_and(|l| l.playing),
             place: lead.place().cloned(),
             version: lead.version(),
             revision: self.db.revision().unwrap_or_default(),
-        };
+        }
+    }
+
+    /// Tell every device, if anything it can see has changed.
+    fn publish(&self) {
+        let now = self.seen(&self.lead());
         self.now.send_if_modified(|seen| {
             let changed = *seen != now;
             *seen = now;
@@ -188,6 +232,69 @@ impl Shows {
     }
 }
 
+impl Shows {
+    /// Write a device's own marks, all under the one lock, so home can't move
+    /// between the check and the writing. Everything written is safe to write
+    /// again, so a device that never heard the answer sends the same once more.
+    fn marks(&self, device: &str, marks: Marks) -> Result<Value, String> {
+        let mut lead = self.lead();
+        let mut next = lead.clone();
+        let lands = match marks.by {
+            By::Term { term } => next
+                .leader()
+                .is_some_and(|l| l.device == device && l.term == term),
+            By::Unmoved { version } => {
+                next.unmoved_since(version)
+                    && matches!(next.play(device, millis()), Answer::Leads { .. })
+            }
+            By::AddWatched => true,
+            By::UseThisSpot => {
+                next.take_over(device, millis());
+                true
+            }
+        };
+        if !lands {
+            let now = self.seen(&lead);
+            return serde_json::to_value(Marked::MovedOn { now }).map_err(|e| e.to_string());
+        }
+        let keeps_spot = matches!(marks.by, By::AddWatched);
+        let entries: Vec<Entry> = marks
+            .entries
+            .into_iter()
+            .filter(|e| !keeps_spot || matches!(e, Entry::Watched { .. }))
+            .collect();
+        let report = inbox::commit(&self.db, &entries)?;
+        if let (false, Some(place)) = (keeps_spot, marks.place) {
+            let text = |e: shows_core::replica::DbError| e.to_string();
+            if let Some(round) = &marks.round {
+                let at = chrono::Utc::now().to_rfc3339();
+                self.db
+                    .save_round_queue(&place.playlist, round, &at)
+                    .map_err(text)?;
+            }
+            self.db
+                .save_place(&place.episode_id, &place.playlist, place.position)
+                .map_err(text)?;
+            let (term, playing) = next
+                .leader()
+                .map_or((0, false), |l| (l.term, l.playing));
+            // Coming home isn't playing: it leaves the lead free to take.
+            let playing = playing && matches!(marks.by, By::Term { .. });
+            next.report(device, term, Some(place), playing, millis());
+        }
+        self.db.save_leadership(&next).map_err(|e| e.to_string())?;
+        log::info!(
+            "{device}'s marks: {} newly watched, {} already watched, {} stop points",
+            report.watched,
+            report.already_watched,
+            report.stopped
+        );
+        let version = next.version();
+        *lead = next;
+        serde_json::to_value(Marked::Added { version }).map_err(|e| e.to_string())
+    }
+}
+
 fn lead_lost(lead: &Leadership) -> String {
     format!(
         "this device doesn't lead: {} does",
@@ -252,6 +359,38 @@ async fn health(State(shows): State<Arc<Shows>>) -> Response {
     }
 }
 
+/// A whole copy of the library, consistent while it serves.
+async fn library(State(shows): State<Arc<Shows>>, headers: HeaderMap) -> Response {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let copied = tokio::task::spawn_blocking(move || {
+        let device = (shows.sign_in)(&headers).map_err(|e| (StatusCode::UNAUTHORIZED, e))?;
+        let failed = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+        let file = std::env::temp_dir().join(format!(
+            "shows-copy-{}-{}.db",
+            std::process::id(),
+            COPIES.fetch_add(1, Ordering::Relaxed)
+        ));
+        let name = file.to_str().ok_or_else(|| failed("no plain name".into()))?;
+        let copied = shows
+            .db
+            .copy_to(name)
+            .map_err(|e| failed(e.to_string()))
+            .and_then(|()| std::fs::read(&file).map_err(|e| failed(e.to_string())));
+        let _ = std::fs::remove_file(&file);
+        log::info!("{device} took a copy of the library");
+        copied
+    })
+    .await;
+    match copied {
+        Ok(Ok(bytes)) => bytes.into_response(),
+        Ok(Err(refused)) => refused.into_response(),
+        Err(e) => {
+            log::error!("a copy failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// The service's routes. A leader going quiet is a change too, so this also
 /// starts the look that notices it; call it inside a runtime.
 pub fn routes(shows: Arc<Shows>) -> axum::Router {
@@ -282,5 +421,14 @@ pub fn routes(shows: Arc<Shows>) -> axum::Router {
                 },
             ),
         )
+        .route(
+            "/marks",
+            post(
+                async |State(shows): State<Arc<Shows>>, headers: HeaderMap, Json(marks): Json<Marks>| {
+                    signed_in(shows, headers, move |s, device| s.marks(device, marks)).await
+                },
+            ),
+        )
+        .route("/library", get(library))
         .with_state(shows)
 }

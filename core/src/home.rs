@@ -229,11 +229,17 @@ impl Home {
     /// Where the leader is. Sent every few seconds, which also keeps the lead,
     /// and at once on a pause or a seek.
     pub fn beat(&self, place: Option<Place>, playing: bool) -> Beat {
+        self.beat_from(|| place, playing)
+    }
+
+    /// [`Home::beat`], reading the place only after the lead it is reported
+    /// under: a lead taken in between can't carry a place read before it.
+    pub fn beat_from(&self, place: impl FnOnce() -> Option<Place>, playing: bool) -> Beat {
+        let term = self.service.term();
         if !matches!(self.standing(), Standing::Leading | Standing::CutOff) {
             return Beat::NotLeading;
         }
-        let term = self.service.term();
-        match self.report(term, place, playing) {
+        match self.report(term, place(), playing) {
             Ok(Reported::Kept { version }) => {
                 let mut inner = self.inner();
                 // A take-over pushed while this was on its way stands.
@@ -243,6 +249,8 @@ impl Home {
                 }
                 Beat::Kept
             }
+            // The lead this was reported under ended, and another began meanwhile.
+            Ok(Reported::LeadLost { .. }) if self.service.term() != term => Beat::NotLeading,
             Ok(Reported::LeadLost { leader }) => {
                 let device = leader.unwrap_or_default();
                 self.service.set_term(0);

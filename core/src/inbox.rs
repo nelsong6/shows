@@ -359,6 +359,23 @@ fn apply_entry(
     Ok(())
 }
 
+/// Commit marks that came straight to the service rather than as a file (S1), in
+/// order. Each is checked first, so a malformed one refuses them all. Applying
+/// them again changes nothing (N5).
+pub fn commit(replica: &Replica, entries: &[Entry]) -> Result<FileReport, String> {
+    let mut read = Vec::new();
+    for entry in entries {
+        let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+        read.push(read_line(&line).map_err(|e| e.to_string())?);
+    }
+    let mut report = FileReport::default();
+    for (entry, at) in read {
+        apply_entry(replica, "marks", entry, at, &mut report, &mut ApplyReport::default())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(report)
+}
+
 /// The inbox as the status feed shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct InboxStatus {
