@@ -66,6 +66,9 @@ pub enum Beat {
 }
 
 struct Inner {
+    /// The lead was gained and home's place isn't loaded here yet: what is still
+    /// loaded is this device's own old spot, which must not be reported.
+    behind: bool,
     standing: Standing,
     /// The term just lost, until its spot is handed over.
     ending: Option<u64>,
@@ -83,6 +86,7 @@ impl Home {
         Home {
             service,
             inner: Mutex::new(Inner {
+                behind: false,
                 standing: Standing::Away,
                 ending: None,
                 version: 0,
@@ -155,6 +159,9 @@ impl Home {
         let mut inner = self.inner();
         inner.standing = match answer {
             Answer::Leads { term } => {
+                if self.service.term() != term {
+                    inner.behind = true;
+                }
                 self.service.set_term(term);
                 inner.ending = None;
                 Standing::Leading
@@ -232,6 +239,17 @@ impl Home {
         self.beat_from(|| place, playing)
     }
 
+    /// Whether this device leads and hasn't caught up with home yet.
+    pub fn behind(&self) -> bool {
+        let inner = self.inner();
+        inner.behind && matches!(inner.standing, Standing::Leading | Standing::CutOff)
+    }
+
+    /// Home's place is loaded here, or is the one that already was.
+    pub fn caught_up(&self) {
+        self.inner().behind = false;
+    }
+
     /// [`Home::beat`], reading the place only after the lead it is reported
     /// under: a lead taken in between can't carry a place read before it.
     pub fn beat_from(&self, place: impl FnOnce() -> Option<Place>, playing: bool) -> Beat {
@@ -286,7 +304,8 @@ impl Home {
             playing: now.playing,
         };
         if led {
-            inner.ending = Some(mine);
+            // One that never caught up has no spot of its own to hand over.
+            inner.ending = (!inner.behind).then_some(mine);
             self.service.set_term(0);
         }
         led

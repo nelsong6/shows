@@ -96,12 +96,23 @@ impl Leadership {
         self.version
     }
 
-    /// A device opened Shows. It leads if nobody else does, and otherwise
-    /// follows, whether the leader is playing or paused.
+    /// A device opened Shows, or found the service again. It leads if nobody
+    /// else does, and otherwise follows. That holds for a leader gone quiet too:
+    /// it may be playing on, cut off, and only pressing play takes its lead.
     pub fn open(&mut self, device: &str, now: i64) -> Answer {
-        match self.rival(device, now) {
-            Some(answer) => answer,
-            None => self.lead(device, false, now),
+        match &self.leader {
+            Some(l) if l.device != device => Answer::Elsewhere {
+                device: l.device.clone(),
+                playing: l.playing && now - l.seen_at <= LEASE_MS,
+            },
+            _ => self.lead(device, false, now),
+        }
+    }
+
+    /// The service was down itself, so its silence says nothing of the leader.
+    pub fn service_started(&mut self, now: i64) {
+        if let Some(leader) = &mut self.leader {
+            leader.seen_at = now;
         }
     }
 
@@ -325,8 +336,34 @@ mod tests {
     #[test]
     fn a_silent_leader_is_replaced_without_a_question() {
         let mut l = playing();
-        assert!(matches!(l.open("pc2", LEASE_MS), Answer::Elsewhere { .. }));
-        assert_eq!(l.open("pc2", LEASE_MS + 1), Answer::Leads { term: 2 });
+        assert!(matches!(
+            l.play("pc2", LEASE_MS),
+            Answer::Elsewhere { playing: true, .. }
+        ));
+        assert_eq!(l.play("pc2", LEASE_MS + 1), Answer::Leads { term: 2 });
+    }
+
+    #[test]
+    fn a_silent_leader_loses_the_lead_only_to_play() {
+        let mut l = playing();
+        assert!(matches!(
+            l.open("pc2", LEASE_MS + 1),
+            Answer::Elsewhere { playing: false, .. }
+        ));
+        assert!(matches!(
+            l.report("pc1", 1, at(900.0), true, 800_000),
+            Reported::Kept { .. }
+        ));
+    }
+
+    #[test]
+    fn a_restarted_service_doesnt_take_its_own_silence_for_the_leaders() {
+        let mut l = playing();
+        l.service_started(800_000);
+        assert!(matches!(
+            l.play("pc2", 800_001),
+            Answer::Elsewhere { playing: true, .. }
+        ));
     }
 
     #[test]

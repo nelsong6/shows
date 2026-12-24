@@ -478,9 +478,6 @@ pub struct Runner {
     /// The version of home's place the loaded round was read at. Behind
     /// [`Home::version`], this window is stale and catches up before it plays.
     loaded_version: AtomicU64,
-    /// This device is taking the lead and hasn't loaded home's place yet. What
-    /// is still loaded is its own old spot, so no place is reported meanwhile.
-    catching_up: AtomicBool,
     /// Play was pressed on a stale window: unpause once it has caught up.
     play_on_load: AtomicBool,
     /// Another device took the lead while this one was cut off. What it played
@@ -596,7 +593,6 @@ impl Runner {
             revision_seen: Mutex::new(None),
             home: None,
             loaded_version: AtomicU64::new(0),
-            catching_up: AtomicBool::new(false),
             play_on_load: AtomicBool::new(false),
             apart: AtomicBool::new(false),
             unsettled: AtomicBool::new(false),
@@ -934,8 +930,12 @@ impl Runner {
         inner.playing.as_ref().map(|e| e.episode_id.clone())
     }
 
-    /// Where playback is, if an episode is loaded and under way.
+    /// Where playback is, if an episode is loaded and under way. A device still
+    /// catching up with home has no place of its own.
     fn place(&self) -> Option<Place> {
+        if self.home().is_some_and(|h| h.behind()) {
+            return None;
+        }
         let cur = self.inner.lock().unwrap().playing.clone()?;
         let position = self.player.time_pos().filter(|p| *p > 1.0)?;
         Some(Place {
@@ -948,7 +948,6 @@ impl Runner {
     /// Play was pressed. Nothing starts here while another device is playing,
     /// or while the service can't say.
     pub fn play(&self) -> ControlOutcome {
-        self.catch_up_first();
         match self.home().map(|h| h.play()) {
             None | Some(Play::Go) => self.start_playing(),
             Some(refused) => self.not_played(refused),
@@ -973,7 +972,6 @@ impl Runner {
         // Asked now: only a leader that is playing has a newer spot to hand over.
         let handing_over = !home.leads() && home.look().is_ok_and(|now| now.playing);
         let before = home.version();
-        self.catch_up_first();
         match home.take_over() {
             Play::Go => {}
             refused => return self.not_played(refused),
@@ -987,16 +985,7 @@ impl Runner {
         self.start_playing()
     }
 
-    /// Before asking for the lead: from here until home's place is loaded, or
-    /// found to be the one already loaded, this device has no place to report.
-    fn catch_up_first(&self) {
-        if self.home().is_some_and(|h| !h.leads()) {
-            self.catching_up.store(true, Ordering::SeqCst);
-        }
-    }
-
     fn not_played(&self, refused: Play) -> ControlOutcome {
-        self.catching_up.store(false, Ordering::SeqCst);
         match refused {
             Play::Ask(device) => {
                 ControlOutcome::noop("playing_elsewhere", format!("playing on {device}"))
@@ -1012,24 +1001,32 @@ impl Runner {
             self.play_on_load.store(true, Ordering::SeqCst);
             return self.reload_round();
         }
-        self.catching_up.store(false, Ordering::SeqCst);
+        self.caught_up();
         self.player.set_pause(false);
         ControlOutcome::applied("playing", "playing")
     }
 
+    /// Whether home has moved since this window read it. While this device leads
+    /// only it moves home, so that is asked of one just taking the lead.
     fn is_stale(&self) -> bool {
-        self.home()
-            .is_some_and(|h| h.version() != self.loaded_version.load(Ordering::SeqCst))
+        self.home().is_some_and(|h| {
+            h.behind() && h.version() != self.loaded_version.load(Ordering::SeqCst)
+        })
+    }
+
+    fn caught_up(&self) {
+        if let Some(home) = &self.home {
+            home.caught_up();
+        }
     }
 
     /// Before a control that moves playback: take the lead, unless another
     /// device is playing. `Some` is why the control doesn't go ahead.
     fn claim(&self) -> Option<ControlOutcome> {
         let home = self.home()?;
-        if home.leads() {
+        if home.leads() && !home.behind() {
             return None;
         }
-        self.catch_up_first();
         match home.play() {
             Play::Go if self.is_stale() => {
                 self.reload_round();
@@ -1039,7 +1036,7 @@ impl Runner {
                 ))
             }
             Play::Go => {
-                self.catching_up.store(false, Ordering::SeqCst);
+                self.caught_up();
                 None
             }
             refused => Some(self.not_played(refused)),
@@ -1055,13 +1052,13 @@ impl Runner {
         };
         let mut place = None;
         let read = || {
-            if !self.catching_up.load(Ordering::SeqCst) {
-                place = self.place();
-            }
+            place = self.place();
             place.clone()
         };
-        match home.beat_from(read, !self.player.paused()) {
-            Beat::Kept if self.catching_up.load(Ordering::SeqCst) => {}
+        // Play has been pressed even while the file it is for still loads.
+        let playing = !self.player.paused() || self.play_on_load.load(Ordering::SeqCst);
+        match home.beat_from(read, playing) {
+            Beat::Kept if home.behind() => {}
             Beat::Kept => {
                 self.loaded_version.store(home.version(), Ordering::SeqCst);
                 self.remember(place.or_else(|| home.place()));
@@ -1722,7 +1719,7 @@ impl Runner {
             Err(_) => None,
         };
         self.note_due.store(true, Ordering::SeqCst);
-        self.catching_up.store(false, Ordering::SeqCst);
+        self.caught_up();
         if self.play_on_load.swap(false, Ordering::SeqCst) {
             self.player.set_pause(false);
         }
@@ -1944,7 +1941,11 @@ impl Runner {
             self.take_in_new_files(playlist)?;
         }
         let round = self.fetch_round(playlist)?;
-        if !round.is_empty() {
+        if self.home().is_some_and(|h| !h.leads()) {
+            // Only the leader writes a round. This one shows, and is drawn again
+            // and written once play makes this device lead.
+            self.loaded_version.store(u64::MAX, Ordering::SeqCst);
+        } else if !round.is_empty() {
             let entries: Vec<(String, String, i32, String)> = round
                 .iter()
                 .enumerate()

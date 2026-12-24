@@ -24,9 +24,13 @@ Tests: beside each, and `server/tests/players.rs`, which runs whole players agai
 - **L5. Taking over is a handover.** The device taken over from pauses, says who took over, and
   hands in its exact spot, for which the new one waits up to 1.5 seconds (the service takes it
   for 3). It doesn't follow by itself after that: pressing play there is L3 or L4 again.
-- **L6. A quiet leader can be replaced.** A leader not heard from for 15 seconds (asleep, frozen,
-  cut off) loses the lead to the next device that plays, without a question. Until one does, it
-  still leads.
+- **L6. A quiet leader can be replaced, by play alone.** A leader not heard from for 15 seconds
+  (asleep, frozen, cut off) loses the lead to the next device that presses play, without a
+  question. A device that only opens, or finds the service again, follows it: the quiet one may
+  be playing on. A restarted service gives the leader its 15 seconds again.
+- **L6a. Catch up before speaking.** A device that gains the lead reports no place until home's
+  is loaded: what it still has loaded is its own old spot. Only the leader writes a round; one
+  that doesn't lead shows the round it would draw.
 - **L7. The service tells everyone.** Each device holds one request open (`POST /now`), answered
   the moment the leader, the place or the library changes.
 

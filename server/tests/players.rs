@@ -85,6 +85,11 @@ fn house() -> House {
         let files = ["1.mkv".to_string(), "2.mkv".to_string()];
         library.create_show(playlist, name, &format!("S:\\{name}"), &files).unwrap();
     }
+    serve(dir, db)
+}
+
+fn serve(dir: tempfile::TempDir, db: String) -> House {
+    let library = Replica::connect(&db);
     let sign_in = Box::new(|h: &axum::http::HeaderMap| {
         h.get("authorization")
             .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
@@ -109,6 +114,12 @@ struct Pc {
 }
 
 impl House {
+    /// The service stopped and started again on the same library.
+    fn restarted(self) -> House {
+        self._runtime.shutdown_background();
+        serve(self.dir, self.db)
+    }
+
     fn pc(&self, name: &'static str, playlist: &str) -> Pc {
         self.pc_on(name, playlist, true)
     }
@@ -266,6 +277,29 @@ fn taking_over_plays_from_the_exact_spot_and_back_again() {
     up.until("upstairs plays", |p| !p.screen.paused() && p.time() == 500.0);
     down.hears();
     assert!(matches!(down.home.standing(), Standing::Following { .. }));
+}
+
+/// The leader finished its round and went quiet before drawing another.
+#[test]
+fn a_pc_that_doesnt_lead_shows_a_new_round_and_writes_it_once_it_plays() {
+    let house = house();
+    let library = Replica::new(&house.db);
+    library
+        .save_leadership(&serde_json::from_value(serde_json::json!({
+            "leader": {"device": "phone", "term": 3, "playing": false, "seen_at": 0},
+            "term": 3, "place": null, "version": 9, "handover": null
+        })).unwrap())
+        .unwrap();
+    let house = house.restarted();
+    let up = house.pc("upstairs", "evening");
+    assert!(matches!(up.home.standing(), Standing::Following { .. }));
+    let shown = up.episode();
+    assert!(shown.is_some());
+    assert!(house.library().get_round_queue().unwrap().is_empty());
+    assert!(up.reloads(|r| r.play()).ok());
+    assert_eq!(up.episode(), shown);
+    up.until("it is written", |_| house.library().get_round_queue().unwrap().len() == 2);
+    up.until("it plays", |p| !p.screen.paused());
 }
 
 struct Stop<'a>(&'a std::sync::atomic::AtomicBool);

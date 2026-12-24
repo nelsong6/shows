@@ -111,7 +111,8 @@ fn millis() -> i64 {
 
 impl Shows {
     pub fn new(db: Replica, sign_in: SignIn) -> Result<Arc<Shows>, String> {
-        let lead = db.leadership().map_err(|e| e.to_string())?;
+        let mut lead = db.leadership().map_err(|e| e.to_string())?;
+        lead.service_started(millis());
         let shows = Arc::new(Shows {
             db,
             lead: Mutex::new(lead),
