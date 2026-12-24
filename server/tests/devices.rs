@@ -205,6 +205,7 @@ fn a_second_device_is_asked_and_the_first_hands_over() {
     let (up, down) = (home.device("upstairs"), home.device("downstairs"));
     assert_eq!(up.open(), Standing::Leading);
     let ids = round(up.service());
+    up.caught_up();
     assert_eq!(up.play(), Play::Go);
     assert_eq!(up.beat(at(&ids[0], 60.0), true), Beat::Kept);
 
