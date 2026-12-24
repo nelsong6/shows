@@ -359,7 +359,7 @@ fn apply_entry(
     Ok(())
 }
 
-/// Commit marks that came straight to the service rather than as a file (S1), in
+/// Commit marks that came straight to the service rather than as a file, in
 /// order. Each is checked first, so a malformed one refuses them all. Applying
 /// them again changes nothing (N5).
 pub fn commit(replica: &Replica, entries: &[Entry]) -> Result<FileReport, String> {

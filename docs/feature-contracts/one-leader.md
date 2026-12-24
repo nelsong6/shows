@@ -60,3 +60,11 @@ Tests: beside each, and `server/tests/players.rs`, which runs whole players agai
 - **L15.** A device proves who it is with a token OpenBao signs for the service (audience
   `shows`), whose `device` claim is the name others see. Each PC's Shows has an OpenBao device of
   its own, `<pc>-shows`, that may ask for that token and nothing else.
+
+## A device that keeps its own copy
+
+- **L16.** The phone works out its rounds away from home, so it carries a read-only copy of the
+  library (`GET /library`) and sends home marks, not library calls (`POST /marks`). A batch lands
+  whole or not at all, by one of four rights: this device leads (`term`), home hasn't moved since
+  this version (`unmoved`), or one of L14's choices (`add_watched`, `use_this_spot`). Otherwise
+  the answer is what home says now, and nothing is written.
