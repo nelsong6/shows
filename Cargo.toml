@@ -1,3 +1,5 @@
 [workspace]
 resolver = "2"
-members = ["core", "desktop"]
+members = ["core", "desktop", "server"]
+# The window needs GTK and WebKit; a plain `cargo test` covers what needs neither.
+default-members = ["core", "server"]

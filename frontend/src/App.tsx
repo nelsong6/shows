@@ -4,6 +4,14 @@ import {
   listShows,
   listHistory,
   getStats,
+  bringHome,
+  checkHome,
+  ControlError,
+  goOffline,
+  takeOver,
+  type Bring,
+  type CheckHome,
+  type Spot,
   pause,
   skip,
   previous,
@@ -155,6 +163,16 @@ function App() {
     return () => window.clearTimeout(id);
   }, [controlToast]);
 
+  const [homePrompt, setHomePrompt] = useState<HomePrompt | null>(null);
+  // The two refusals that are really questions.
+  const promptFor = useCallback((e: unknown) => {
+    const kind = e instanceof ControlError
+      ? {playing_elsewhere: 'elsewhere', service_away: 'away'}[e.status] as 'elsewhere' | 'away' | undefined
+      : undefined;
+    if (kind) setHomePrompt({kind});
+    return kind !== undefined;
+  }, []);
+
   const runControl = useCallback(
     async (action: () => Promise<ControlResult>, options?: {success?: boolean}) => {
       try {
@@ -164,14 +182,51 @@ function App() {
         }
         return true;
       } catch (e) {
+        if (promptFor(e)) return false;
         const message = e instanceof Error ? e.message : 'control failed';
         showControlToast(message, 'danger');
         console.error(e);
         return false;
       }
     },
-    [showControlToast],
+    [showControlToast, promptFor],
   );
+
+  // A window opened while another device plays says so once. One that was just
+  // taken over from has been told already.
+  const lead = status.lead;
+  const asked = useRef<string | null>(null);
+  useEffect(() => {
+    if (!lead) return;
+    if (lead.standing === 'following' && lead.playing) {
+      if (asked.current === null) setHomePrompt({kind: 'elsewhere'});
+      asked.current = lead.device ?? '';
+    } else if (lead.standing === 'leading') {
+      asked.current = '';
+    }
+    // The question goes once it no longer stands.
+    setHomePrompt((p) => {
+      if (p?.kind === 'elsewhere' && !(lead.standing === 'following' && lead.playing)) return null;
+      if (p?.kind === 'away' && lead.standing !== 'away') return null;
+      return p;
+    });
+  }, [lead?.standing, lead?.playing, lead?.device]);
+
+  const askHome = async () => {
+    try {
+      const found = await checkHome();
+      if (found.found === 'moved_on') {
+        setHomePrompt({kind: 'moved', found});
+        return;
+      }
+      setHomePrompt(null);
+      if (found.found === 'failed') showControlToast(`Still offline: ${found.why}`, 'danger');
+      else if (found.found === 'added') showControlToast('Back with home. What you watched here was added.', 'info');
+      else showControlToast('Nothing was waiting to go home.', 'info');
+    } catch (e) {
+      showControlToast(e instanceof Error ? e.message : 'check home failed', 'danger');
+    }
+  };
 
   // Library/watch stats for the dashboard — refresh on phase change and after
   // each advance (the watched counts move).
@@ -284,11 +339,16 @@ function App() {
     const sent = sync.desired;
     sync.inFlight = true;
     pause(sent)
-      .catch(() => {
+      .catch((e) => {
         const current = pauseSync.current;
         if (current.desired !== null && current.desired === sent) {
           current.desired = null;
         }
+        // It didn't happen: show what is true again.
+        const actual = pbRef.current?.paused ?? !sent;
+        pauseRef.current = actual;
+        setDisplayPaused(actual);
+        if (!promptFor(e)) showControlToast(e instanceof Error ? e.message : 'control failed', 'danger');
       })
       .finally(() => {
         const current = pauseSync.current;
@@ -297,7 +357,7 @@ function App() {
           pumpPauseQueue();
         }
       });
-  }, []);
+  }, [promptFor, showControlToast]);
 
   const requestPause = useCallback((paused: boolean) => {
     pauseRef.current = paused;
@@ -620,6 +680,7 @@ function App() {
     maximized: !!status.window_maximized,
     dashboardOpen: showSettings,
     databaseReachable: status.database?.reachable ?? false,
+    waitingForHome: status.lead?.standing === 'offline' || !!status.lead?.apart,
     playlist: status.playlist,
     playlists: status.playlists ?? [],
     round,
@@ -658,6 +719,12 @@ function App() {
       case 'catch-up':
         setSelected(null);
         void runControl(reloadRound, {success: true});
+        break;
+      case 'check-home':
+        void askHome();
+        break;
+      case 'offline':
+        setHomePrompt({kind: 'offline'});
         break;
       case 'back':
         void runControl(() => seekRelative(-10));
@@ -1001,6 +1068,29 @@ function App() {
       />
       <VolumeOsd volume={volOsd} />
       <CopyWait fileCopy={status.file_copy} />
+      {(lead?.standing === 'offline' || lead?.apart) && !homePrompt && (!controlsIdle || lead.apart) && (
+        <div className="home-pill">
+          <span>{lead.apart ? 'Another device took over while this one was cut off' : 'Offline'}</span>
+          <button onClick={() => void askHome()}>Check home</button>
+        </div>
+      )}
+      {lead?.standing === 'away' && !homePrompt && (
+        <div className="home-pill">
+          <span>Can't reach home</span>
+          <button onClick={() => setHomePrompt({kind: 'offline'})}>Play offline</button>
+        </div>
+      )}
+      {homePrompt && (
+        <HomeQuestion
+          prompt={homePrompt}
+          device={lead?.device}
+          onClose={() => setHomePrompt(null)}
+          onTakeOver={() => { setHomePrompt(null); void runControl(takeOver); }}
+          onAskOffline={() => setHomePrompt({kind: 'offline'})}
+          onOffline={() => { setHomePrompt(null); void runControl(goOffline, {success: true}); }}
+          onBring={(choice) => { setHomePrompt(null); void runControl(() => bringHome(choice), {success: true}); }}
+        />
+      )}
       {controlToast && <ControlToast message={controlToast.message} level={controlToast.level} />}
       <CommandPalette
         open={palette !== null}
@@ -1233,6 +1323,88 @@ function timeLeft(c: NonNullable<FileCopyStatus['copying']>): string | null {
 
 // Shown while the episode to play waits for its copy from the NAS: video
 // can't start until the file is here, so this says how long, or why not.
+type HomePrompt =
+  | {kind: 'elsewhere'}
+  | {kind: 'away'}
+  | {kind: 'offline'}
+  | {kind: 'moved'; found: Extract<CheckHome, {found: 'moved_on'}>};
+
+function spotText(spot: Spot | null): string {
+  if (!spot) return 'nothing under way';
+  const at = Math.floor(spot.position);
+  const minutes = `${Math.floor(at / 60)}:${String(at % 60).padStart(2, '0')}`;
+  return `${[spot.show, spot.episode].filter(Boolean).join(', ') || 'an episode since removed'}, at ${minutes}`;
+}
+
+// The questions about who plays, each asked by a person's own press or by opening
+// the window while another device plays. Escape and "Not now" change nothing.
+function HomeQuestion({ prompt, device, onClose, onTakeOver, onAskOffline, onOffline, onBring }: {
+  prompt: HomePrompt;
+  device?: string;
+  onClose: () => void;
+  onTakeOver: () => void;
+  onAskOffline: () => void;
+  onOffline: () => void;
+  onBring: (choice: Bring) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { box.current?.querySelector('button')?.focus(); }, [prompt.kind]);
+  let title: string;
+  let detail: string[] = [];
+  let choices: {label: string; act: () => void}[];
+  switch (prompt.kind) {
+    case 'elsewhere':
+      title = `Playing on ${device ?? 'another device'}`;
+      detail = ['Take over here? It carries on from the same spot and stops there.'];
+      choices = [{label: 'Take over here', act: onTakeOver}];
+      break;
+    case 'away':
+      title = "Can't reach home";
+      detail = ["Shows can't tell whether another device is playing."];
+      choices = [{label: 'Play offline…', act: onAskOffline}];
+      break;
+    case 'offline':
+      title = 'Play offline?';
+      detail = ['You carry on from where this device last knew you were. What you watch stays here until you press Check home.'];
+      choices = [{label: 'Yes, play offline', act: onOffline}];
+      break;
+    case 'moved': {
+      const {found} = prompt;
+      title = 'Home has moved on since';
+      detail = [
+        `Home: ${spotText(found.home)}${found.leader ? ` (${found.leader})` : ''}`,
+        `Here: ${spotText(found.here)}; ${found.watched_here} finished here`,
+      ];
+      choices = [
+        {label: "Add what I watched, keep home's spot", act: () => onBring('add_watched')},
+        ...(found.here ? [{label: 'Move home to this spot', act: () => onBring('use_this_spot')}] : []),
+        {label: 'Throw away what I did here', act: () => onBring('discard')},
+      ];
+      break;
+    }
+  }
+  return (
+    <div
+      ref={box}
+      className="home-question"
+      role="dialog"
+      aria-label={title}
+      onKeyDown={(e) => {
+        // The player's own shortcuts stay out of a question.
+        e.stopPropagation();
+        if (e.key === 'Escape') onClose();
+      }}
+    >
+      <div className="home-question-title">{title}</div>
+      {detail.map((line) => <div key={line} className="home-question-detail">{line}</div>)}
+      <div className="home-question-choices">
+        {choices.map((c) => <button key={c.label} onClick={c.act}>{c.label}</button>)}
+        <button className="quiet" onClick={onClose}>Not now</button>
+      </div>
+    </div>
+  );
+}
+
 function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
   const waiting = fileCopy?.waiting;
   if (!waiting) return null;

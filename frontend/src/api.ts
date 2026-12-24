@@ -101,7 +101,29 @@ export type FileCopyStatus = {
   } | null;
 };
 
+// Who plays, as this window knows it; see desktop-status.md.
+export type Lead = {
+  standing: 'away' | 'leading' | 'cut_off' | 'following' | 'offline';
+  // Following: the device that leads, and whether it is playing.
+  device?: string;
+  playing?: boolean;
+  // Another device took over while this one was cut off, and what was watched
+  // here waits for a choice.
+  apart: boolean;
+};
+
+export type Spot = {show: string; episode: string; episode_id: string; position: number};
+
+export type CheckHome =
+  | {found: 'nothing_waiting'}
+  | {found: 'added'}
+  | {found: 'moved_on'; leader: string | null; home: Spot | null; here: Spot | null; watched_here: number}
+  | {found: 'failed'; why: string};
+
+export type Bring = 'add_watched' | 'use_this_spot' | 'discard';
+
 export type Status = {
+  lead?: Lead | null;
   phase: Phase;
   message: string;
   // The playlist this computer plays, and every playlist it could switch to.
@@ -200,20 +222,41 @@ export async function getStats(): Promise<Stats> {
   return r.json();
 }
 
-export async function pause(paused?: boolean): Promise<void> {
-  let url = '/pause';
-  if (paused !== undefined) {
-    url += `?state=${paused}`;
-  }
-  const r = await fetch(url, { method: 'POST' });
-  if (!r.ok) throw new Error(`/pause ${r.status}`);
-}
 
 export type ControlResult = {
   ok: boolean;
   status: string;
   message: string;
 };
+
+// A control that didn't happen, and the server's word for why.
+export class ControlError extends Error {
+  constructor(message: string, readonly status: string) {
+    super(message);
+  }
+}
+
+export async function pause(paused: boolean): Promise<ControlResult> {
+  return postControl(`/pause?state=${paused}`);
+}
+
+export async function takeOver(): Promise<ControlResult> {
+  return postControl('/home/take-over');
+}
+
+export async function goOffline(): Promise<ControlResult> {
+  return postControl('/home/offline', {confirmed: true});
+}
+
+export async function bringHome(choice: Bring): Promise<ControlResult> {
+  return postControl('/home/bring', {choice});
+}
+
+export async function checkHome(): Promise<CheckHome> {
+  const r = await fetch('/home/check', {method: 'POST'});
+  if (!r.ok) throw new Error(`/home/check ${r.status}`);
+  return r.json();
+}
 
 async function postControl(path: string, body?: unknown): Promise<ControlResult> {
   const r = await fetch(path, {
@@ -231,7 +274,7 @@ async function postControl(path: string, body?: unknown): Promise<ControlResult>
     message: `${path} returned ${r.status}`,
   }));
   if (!r.ok || !data.ok) {
-    throw new Error(data.message || `${path} ${r.status}`);
+    throw new ControlError(data.message || `${path} ${r.status}`, data.status ?? '');
   }
   return data;
 }

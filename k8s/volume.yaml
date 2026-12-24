@@ -1,0 +1,13 @@
+# The library: every show, episode, round and spot (about 3 MB). k3s's default storage class
+# (local-path) keeps it on the node; nas-backup copies it each night. Argo CD never deletes it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

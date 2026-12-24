@@ -1,0 +1,10 @@
+# The Shows service on the home cluster (nelsong6/home-cluster), synced by its Argo CD.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: shows
+resources:
+  - secrets.yaml
+  - volume.yaml
+  - deployment.yaml
+  - service.yaml
+  - route.yaml

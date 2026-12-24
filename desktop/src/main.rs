@@ -30,12 +30,16 @@ mod webserver;
 use std::sync::{Arc, mpsc::sync_channel};
 use std::time::{Duration, Instant};
 
+use shows_core::away::Kept;
+use shows_core::home::Home;
 use shows_core::inbox::Inbox;
 use shows_core::leaves::LeaveLog;
 use shows_core::pending::PendingWatches;
 use shows_core::playlist::PlaylistChoice;
 use shows_core::replica::Replica;
 use shows_core::runner::{Callbacks, PlayerOps, Runner, StopFlag};
+use shows_core::service::{Service, Token};
+use shows_core::sign_in::SignIn;
 use webserver::{
     StatusCopying, StatusFileSync, StatusFileSyncProblem, StatusPatch, StatusPhase,
     StatusRemovedShow, StatusRoundEntry, StatusWaiting,
@@ -215,6 +219,13 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("mark-watched") {
         return mark_watched(&args[1..]);
     }
+    // `shows-desktop device-key` prints this PC's name for the Shows service and the
+    // public half of its key, made the first time, to register it with.
+    if args.first().map(String::as_str) == Some("device-key") {
+        let sign_in = sign_in();
+        println!("{}\n{}", sign_in.device(), sign_in.public_key()?);
+        return Ok(());
+    }
     // `shows-desktop update <current>`: at-update's hand-off (update.rs). It closes the
     // running player, so it runs before the guard.
     if args.first().map(String::as_str) == Some("update") {
@@ -256,11 +267,13 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     let choice = Arc::new(PlaylistChoice::open(data_dir().join("playlist.txt")));
-    // Every computer opens the NAS database directly. SQLite commit order is
-    // authoritative; there is no independently-owned local database to merge.
+    // The Shows service holds the one library and says who leads; nothing here opens
+    // the database. The path still names this computer's waiting lists.
     let shared_db_path = shared_db_path();
-    log::info!("opening authoritative database at {shared_db_path}");
-    let replica = Arc::new(Replica::connect(&shared_db_path));
+    let service = shows_service();
+    log::info!("the library is at {}", service.address());
+    let home = Arc::new(Home::new(service.clone()));
+    let replica = Arc::new(Replica::remote(service.clone()));
     let pending = Arc::new(PendingWatches::for_database(&data_dir(), &shared_db_path));
     let leaves = Arc::new(LeaveLog::for_database(
         &data_dir(),
@@ -278,7 +291,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         pending.clone(),
         leaves.clone(),
         inbox.clone(),
-        shared_db_path.clone(),
+        service.address().to_string(),
     );
     publish_database(replica.revision().ok());
     let port = server.start();
@@ -435,7 +448,8 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             stop.clone(),
             cb,
         )
-        .with_inbox(inbox),
+        .with_inbox(inbox)
+        .with_home(home, Kept::open(data_dir())),
     );
 
     server.set_player(player.clone());
@@ -502,16 +516,29 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         player.set_on_playback_change(Box::new(move || wake_status()));
     }
 
-    // Watches the shared revision. A share can't push a change, so this polls,
-    // and it is what notices the database going away and coming back. Each
-    // look also applies the phone's inbox.
+    // Hears at once of every change at home, a take-over above all.
     {
-        let (r, watcher_stop) = (runner.clone(), stop.clone());
+        let r = runner.clone();
+        std::thread::Builder::new()
+            .name("home-follower".into())
+            .spawn(move || r.follow_home())
+            .expect("spawn home follower");
+    }
+    // Notices the service going away and coming back, and sends what waited
+    // meanwhile. Each look also applies the phone's inbox.
+    {
+        let (r, watcher_stop, s) = (runner.clone(), stop.clone(), server.clone());
+        let mut lead = serde_json::Value::Null;
         std::thread::Builder::new()
             .name("database-revision-watcher".into())
             .spawn(move || {
                 while !watcher_stop.wait_timeout(Duration::from_secs(2)) {
                     publish_database(r.check_database());
+                    let now = r.lead_status();
+                    if now != lead {
+                        lead = now;
+                        s.notify();
+                    }
                 }
             })
             .expect("spawn database revision watcher");
@@ -525,21 +552,21 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .spawn(move || r.run())
             .expect("spawn runner");
     }
-    // Resume-saver: persist position periodically so a crash keeps your place.
+    // Tells home the position every few seconds, which also keeps the lead.
     {
         let (r, st) = (runner.clone(), stop.clone());
         std::thread::Builder::new()
             .name("resume-saver".into())
             .spawn(move || {
-                while !st.wait_timeout(Duration::from_secs(15)) {
+                while !st.wait_timeout(Duration::from_secs(5)) {
                     r.save_resume();
                 }
             })
             .expect("spawn resume-saver");
     }
 
-    // On window close: capture the resume point and the leave in the NAS
-    // database, then stop.
+    // On window close: send the resume point and the leave home, give up the
+    // lead, then stop.
     {
         let (r, st) = (runner.clone(), stop.clone());
         compositor.set_quit(Box::new(move || {
@@ -564,7 +591,28 @@ fn computer_name() -> String {
     }
 }
 
-/// The NAS database every computer opens, or `SHOWS_SHARED_DB`'s.
+/// Shows' own OpenBao device on this PC.
+fn sign_in() -> SignIn {
+    SignIn::new(&computer_name(), data_dir().join("device-key.pem"))
+}
+
+/// The Shows service, or the one `SHOWS_SERVICE` names. One on this computer is a
+/// test's, which takes a device's word for its name.
+fn shows_service() -> Arc<Service> {
+    let address = std::env::var("SHOWS_SERVICE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://shows.home.romaine.life".into());
+    let token: Token = if address.starts_with("http://127.0.0.1:") {
+        let name = std::env::var("SHOWS_DEVICE").unwrap_or_else(|_| computer_name().to_lowercase());
+        Box::new(move || Ok(Some(name.clone())))
+    } else {
+        sign_in().into_token()
+    };
+    Arc::new(Service::new(&address, token))
+}
+
+/// Where the library was before the service held it, or `SHOWS_SHARED_DB`'s.
 fn shared_db_path() -> String {
     std::env::var("SHOWS_SHARED_DB")
         .ok()
@@ -592,13 +640,14 @@ fn phone_inbox_dir(shared_db_path: &str) -> std::path::PathBuf {
 
 /// Marks the given episodes watched through the player's own advance (I2, I3) and
 /// says what it did. Fails, with a non-zero exit, when an ID matches no episode or
-/// the database can't be reached; IDs that matched are marked either way.
+/// the service can't be reached; IDs that matched are marked either way.
 fn mark_watched(ids: &[String]) -> std::result::Result<(), Box<dyn std::error::Error>> {
     if ids.is_empty() {
         return Err("usage: shows-desktop mark-watched <episode id>...".into());
     }
-    let path = shared_db_path();
-    let replica = Replica::connect(&path);
+    let service = shows_service();
+    let path = service.address().to_string();
+    let replica = Replica::remote(service);
     let (marked, unknown) = replica.advance_episodes(ids)?;
     log::info!(
         "mark-watched: {marked} newly watched of {} asked, unknown {unknown:?}, database {path}",

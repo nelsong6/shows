@@ -25,9 +25,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+use crate::engine::Show;
+use crate::away::{self, Alone, Kept, Note, Said};
 use crate::copier::{CacheReport, Copier, CopyItem, Plan};
 use crate::engine;
+use crate::home::{Beat, Home, Now, Play, Standing};
 use crate::inbox::Inbox;
+use crate::leader::Place;
 use crate::leaves::{LeaveLog, LeaveReason, PlaybackLeave};
 use crate::pending::{PendingWatch, PendingWatches};
 use crate::playlist::PlaylistChoice;
@@ -132,6 +138,8 @@ pub trait PlayerOps: Send + Sync {
     fn show_text(&self, text: &str, duration_ms: i64);
     fn skip(&self);
     fn previous(&self);
+    fn set_pause(&self, paused: bool);
+    fn paused(&self) -> bool;
     fn time_pos(&self) -> Option<f64>;
     /// The loaded file's length in seconds.
     fn duration(&self) -> Option<f64>;
@@ -465,7 +473,83 @@ pub struct Runner {
     /// The shared revision [`Runner::check_database`] last saw, so it rereads
     /// the round's watched marks only when the database changed.
     revision_seen: Mutex<Option<i64>>,
+    /// Who leads, asked of the Shows service.
+    home: Option<Arc<Home>>,
+    /// The version of home's place the loaded round was read at. Behind
+    /// [`Home::version`], this window is stale and catches up before it plays.
+    loaded_version: AtomicU64,
+    /// Play was pressed on a stale window: unpause once it has caught up.
+    play_on_load: AtomicBool,
+    /// Another device took the lead while this one was cut off. What it played
+    /// alone stays here until the person chooses what to do with it.
+    apart: AtomicBool,
+    /// The last run left something unsent, and home hasn't been asked yet.
+    unsettled: AtomicBool,
+    kept: Option<Kept>,
+    /// An episode loaded since the round was last kept for offline mode.
+    note_due: AtomicBool,
 }
+
+/// What "Check home" found.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "found", rename_all = "snake_case")]
+pub enum CheckHome {
+    NothingWaiting,
+    /// Home was where this device left it, and now has what was done here.
+    Added,
+    /// Home moved on meanwhile, so nothing was changed.
+    MovedOn {
+        leader: Option<String>,
+        home: Option<Spot>,
+        here: Option<Spot>,
+        /// How many episodes were finished here.
+        watched_here: usize,
+    },
+    Failed {
+        why: String,
+    },
+}
+
+/// A place in words a person knows it by.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Spot {
+    pub show: String,
+    /// The episode's file, without its folders.
+    pub episode: String,
+    pub episode_id: String,
+    pub position: f64,
+}
+
+/// What to do with this device's own doings once home has moved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bring {
+    /// Add the episodes watched here; home stays at its own spot.
+    AddWatched,
+    /// Add them and move home to this device's spot.
+    UseThisSpot,
+    /// Let them go.
+    Discard,
+}
+
+fn spot(shows: &[Show], place: Place) -> Spot {
+    let found = shows.iter().find_map(|s| {
+        let episode = s.episodes.iter().find(|e| e.id == place.episode_id)?;
+        let file = episode.relative_path.rsplit(['\\', '/']).next()?;
+        let name = file.rsplit_once('.').map_or(file, |(name, _)| name);
+        Some((s.name.clone(), name.to_string()))
+    });
+    let (show, episode) = found.unwrap_or_default();
+    Spot {
+        show,
+        episode,
+        episode_id: place.episode_id,
+        position: place.position,
+    }
+}
+
+/// How long a take-over waits for the old leader's exact spot.
+const HANDOVER_WAIT: Duration = Duration::from_millis(1500);
 
 impl Runner {
     pub fn new(
@@ -507,6 +591,13 @@ impl Runner {
             }),
             copier,
             revision_seen: Mutex::new(None),
+            home: None,
+            loaded_version: AtomicU64::new(0),
+            play_on_load: AtomicBool::new(false),
+            apart: AtomicBool::new(false),
+            unsettled: AtomicBool::new(false),
+            kept: None,
+            note_due: AtomicBool::new(false),
         }
     }
 
@@ -517,9 +608,510 @@ impl Runner {
         self
     }
 
+    /// Take part in the lead `home` keeps ([`crate::leader`]), keeping what an
+    /// absence needs in `kept`. An offline spell the last run was in goes on.
+    pub fn with_home(mut self, home: Arc<Home>, kept: Kept) -> Runner {
+        if let Some(db) = kept.offline() {
+            log::info!("still offline since the last run");
+            self.replica.go_offline(Arc::new(db));
+        } else {
+            let waiting = self.pending.count() + self.leaves.count() > 0;
+            self.unsettled = AtomicBool::new(waiting || kept.said().mine.is_some());
+        }
+        self.home = Some(home);
+        self.kept = Some(kept);
+        self
+    }
+
+    // ── the lead ─────────────────────────────────────────────────────────
+    fn leads(&self) -> bool {
+        self.home().is_none_or(|h| h.leads())
+    }
+
+    /// Whether what was played here waits for a choice; see [`Runner::beat`].
+    pub fn is_apart(&self) -> bool {
+        self.apart.load(Ordering::SeqCst)
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.replica.offline().is_some()
+    }
+
+    /// Nothing waiting here may be sent: the person hasn't chosen, or it isn't
+    /// known yet whether home has moved.
+    fn holds(&self) -> bool {
+        self.is_apart() || self.unsettled.load(Ordering::SeqCst)
+    }
+
+    /// The lead, unless this device is offline and has no part in it.
+    fn home(&self) -> Option<&Arc<Home>> {
+        self.home.as_ref().filter(|_| !self.is_offline())
+    }
+
+    /// The spot this device couldn't report, unless it has since finished that
+    /// episode, which its waiting mark says better.
+    fn unreported(&self) -> Option<Place> {
+        let mine = self.kept.as_ref()?.said().mine?;
+        let finished = self
+            .pending
+            .entries()
+            .iter()
+            .any(|w| w.episode_id == mine.episode_id);
+        (!finished).then_some(mine)
+    }
+
+    /// Remember where home is. While something waits here, what it is compared
+    /// with has to stay as it was.
+    fn remember(&self, place: Option<Place>) {
+        if let (Some(home), Some(kept)) = (self.home(), &self.kept)
+            && !self.holds()
+        {
+            kept.set_said(Said {
+                version: Some(home.version()),
+                place,
+                mine: None,
+            });
+        }
+    }
+
+    /// What the last run couldn't send goes now if home is where it was, and
+    /// waits for a choice if not.
+    fn settle_last_run(&self, now: &Now) {
+        let (Some(home), Some(kept)) = (self.home(), &self.kept) else {
+            return;
+        };
+        if !self.unsettled.load(Ordering::SeqCst) {
+            return;
+        }
+        let said = kept.said();
+        let mut carry_on = said.version == Some(now.version) && home.leads();
+        if carry_on && let Some(mine) = self.unreported() {
+            carry_on = matches!(home.beat(Some(mine), false), Beat::Kept);
+        }
+        self.apart.store(!carry_on, Ordering::SeqCst);
+        self.unsettled.store(false, Ordering::SeqCst);
+        if carry_on {
+            self.remember(home.look().ok().and_then(|n| n.place));
+        }
+    }
+
+    /// Keep the loaded round for offline mode, once per load.
+    fn keep_note(&self) {
+        if self.home().is_none() || !self.note_due.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let (Some(kept), Some(playlist)) = (&self.kept, self.playlist()) {
+            match Note::take(&self.replica, &playlist) {
+                Ok(note) => kept.set_note(&note),
+                Err(e) => {
+                    log::warn!("the round was not kept for offline: {e}");
+                    self.note_due.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    // ── offline, by choice ───────────────────────────────────────────────
+    /// "Play offline" was pressed; `confirmed` once the person has confirmed it.
+    /// Never entered any other way.
+    pub fn go_offline(&self, confirmed: bool) -> ControlOutcome {
+        let Some(kept) = &self.kept else {
+            return ControlOutcome::noop("no_service", "Shows isn't using the service");
+        };
+        if self.is_offline() {
+            return ControlOutcome::noop("already_offline", "already offline");
+        }
+        if !confirmed {
+            return ControlOutcome::noop(
+                "confirm_offline",
+                "Play offline? What you watch stays on this device until you press Check home.",
+            );
+        }
+        let Some(note) = kept.note() else {
+            return ControlOutcome::failed(
+                "nothing_saved",
+                "this device has no round saved to play offline",
+            );
+        };
+        // Its exact spot, kept here if it can't be reported.
+        self.beat();
+        self.player.set_pause(true);
+        let begun = kept.begin_offline(note, self.pending.entries(), self.leaves.pending().entries());
+        let db = match begun {
+            Ok(db) => db,
+            Err(e) => {
+                return ControlOutcome::failed("offline_failed", format!("still online: {e}"));
+            }
+        };
+        if let Some(home) = &self.home
+            && home.standing() == Standing::Leading
+        {
+            home.close();
+        }
+        self.replica.go_offline(Arc::new(db));
+        // The offline file has these now.
+        self.forget_waiting();
+        self.apart.store(false, Ordering::SeqCst);
+        self.unsettled.store(false, Ordering::SeqCst);
+        log::info!("offline, by choice");
+        self.play_on_load.store(true, Ordering::SeqCst);
+        self.reload_round();
+        ControlOutcome::applied("offline", "playing offline")
+    }
+
+    fn forget_waiting(&self) {
+        let _ = self.pending.flush(|_| Ok::<_, ()>(()));
+        let _ = self.leaves.pending().flush(|_| Ok::<_, ()>(()));
+    }
+
+    /// What this device did on its own and hasn't sent.
+    fn alone(&self) -> DbResult<Alone> {
+        if let Some(db) = self.replica.offline() {
+            return away::done_offline(&db);
+        }
+        let said = self.kept.as_ref().map(Kept::said).unwrap_or_default();
+        Ok(Alone {
+            version: said.version,
+            watched: self.pending.entries(),
+            leaves: self.leaves.pending().entries(),
+            place: self.unreported(),
+            ..Alone::default()
+        })
+    }
+
+    /// "Check home" was pressed. If home is where this device left it, what was
+    /// done here is added to it. If home has moved on, nothing changes and the
+    /// answer says where both are; [`Runner::bring_home`] carries out the choice.
+    pub fn check_home(&self) -> CheckHome {
+        let Some(home) = &self.home else {
+            return CheckHome::NothingWaiting;
+        };
+        if self.is_offline() {
+            self.save_resume();
+        } else if !self.holds() {
+            return CheckHome::NothingWaiting;
+        }
+        let failed = |why: String| CheckHome::Failed { why };
+        let alone = match self.alone() {
+            Ok(alone) => alone,
+            Err(e) => return failed(e.to_string()),
+        };
+        let mut now = match home.look() {
+            Ok(now) => now,
+            Err(e) => return failed(format!("the Shows service can't be reached: {e:?}")),
+        };
+        if alone.version == Some(now.version) {
+            // Leading first, so home can't move between this look and the adding.
+            let leads = home.play() == Play::Go;
+            now = match home.look() {
+                Ok(now) => now,
+                Err(e) => return failed(format!("the Shows service can't be reached: {e:?}")),
+            };
+            if leads && alone.version == Some(now.version) {
+                return match self.land(&alone, true) {
+                    Ok(()) => CheckHome::Added,
+                    Err(e) => failed(e),
+                };
+            }
+        }
+        // Home's library names both: this device's may lack home's episode.
+        let shows: Vec<Show> = home.service().call("all_shows", ()).unwrap_or_default();
+        CheckHome::MovedOn {
+            leader: now.leader,
+            home: now.place.map(|p| spot(&shows, p)),
+            here: alone.place.map(|p| spot(&shows, p)),
+            watched_here: alone.watched.len(),
+        }
+    }
+
+    /// Do what was chosen after [`CheckHome::MovedOn`].
+    pub fn bring_home(&self, choice: Bring) -> ControlOutcome {
+        let Some(home) = &self.home else {
+            return ControlOutcome::noop("no_service", "Shows isn't using the service");
+        };
+        if !self.is_offline() && !self.holds() {
+            return ControlOutcome::noop("nothing_waiting", "nothing is waiting to go home");
+        }
+        let alone = match self.alone() {
+            _ if choice == Bring::Discard => Ok(Alone::default()),
+            alone => alone.map_err(|e| e.to_string()),
+        };
+        let done = alone.and_then(|alone| {
+            home.look().map_err(|e| format!("{e:?}"))?;
+            let mine = choice == Bring::UseThisSpot;
+            if mine && home.take_over() != Play::Go {
+                return Err("the lead couldn't be taken".into());
+            }
+            self.land(&alone, mine)
+        });
+        match done {
+            Ok(()) => ControlOutcome::applied("home", "back with home"),
+            Err(e) => ControlOutcome::failed("not_home", format!("nothing was let go of here: {e}")),
+        }
+    }
+
+    /// Write `alone` to the library and be done with it here. A failure part way
+    /// keeps all of it here: everything is safe to write twice. `spot` moves home
+    /// to this device's place too, which needs the lead.
+    fn land(&self, alone: &Alone, spot: bool) -> Result<(), String> {
+        self.player.set_pause(true);
+        // The file still loaded is this device's own round: nothing more is said
+        // of it, or a save now would report its spot as home's.
+        let (visit, playing) = {
+            let mut inner = self.inner.lock().unwrap();
+            (inner.visit.take(), inner.playing.take())
+        };
+        let offline = self.replica.go_home();
+        if let Err(e) = self.write_alone(alone, spot) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.visit = visit;
+            inner.playing = playing;
+            drop(inner);
+            if let Some(db) = offline {
+                self.replica.go_offline(db);
+            }
+            return Err(e);
+        }
+        if offline.is_some()
+            && let Some(kept) = &self.kept
+            && let Err(e) = kept.end_offline()
+        {
+            // Landing it again on the next run would change nothing.
+            log::error!("the offline file could not be set aside: {e}");
+        }
+        self.forget_waiting();
+        self.apart.store(false, Ordering::SeqCst);
+        self.unsettled.store(false, Ordering::SeqCst);
+        if let Some(home) = &self.home {
+            if home.standing() == Standing::Away {
+                home.open();
+            }
+            self.remember(home.look().ok().and_then(|n| n.place));
+        }
+        self.reload_round();
+        self.database_changed();
+        Ok(())
+    }
+
+    fn write_alone(&self, alone: &Alone, spot: bool) -> Result<(), String> {
+        let text = |e: crate::replica::DbError| e.to_string();
+        for watch in &alone.watched {
+            watch.commit(&self.replica).map_err(text)?;
+        }
+        for leave in &alone.leaves {
+            self.replica.record_leave(leave).map_err(text)?;
+        }
+        if !spot {
+            return Ok(());
+        }
+        for (episode, at) in &alone.stopped {
+            self.replica
+                .set_resume_if_unwatched(episode, *at)
+                .map_err(text)?;
+        }
+        let (Some(place), Some(home)) = (&alone.place, &self.home) else {
+            return Ok(());
+        };
+        if let Some(round) = &alone.round {
+            let now = chrono::Utc::now().to_rfc3339();
+            self.replica
+                .save_round_queue(&place.playlist, round, &now)
+                .map_err(text)?;
+        }
+        match home.beat(Some(place.clone()), false) {
+            Beat::Kept => Ok(()),
+            other => Err(format!("the spot wasn't taken: {other:?}")),
+        }
+    }
+
+    /// The episode loaded now.
+    pub fn playing_episode(&self) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        inner.playing.as_ref().map(|e| e.episode_id.clone())
+    }
+
+    /// Where playback is, if an episode is loaded and under way.
+    fn place(&self) -> Option<Place> {
+        let cur = self.inner.lock().unwrap().playing.clone()?;
+        let position = self.player.time_pos().filter(|p| *p > 1.0)?;
+        Some(Place {
+            playlist: cur.playlist,
+            episode_id: cur.episode_id,
+            position,
+        })
+    }
+
+    /// Play was pressed. Nothing starts here while another device is playing,
+    /// or while the service can't say.
+    pub fn play(&self) -> ControlOutcome {
+        match self.home().map(|h| h.play()) {
+            None | Some(Play::Go) => self.start_playing(),
+            Some(refused) => self.not_played(refused),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.player.paused()
+    }
+
+    pub fn pause(&self) -> ControlOutcome {
+        self.player.set_pause(true);
+        self.beat();
+        ControlOutcome::applied("paused", "paused")
+    }
+
+    /// "Take over here" was chosen: lead, from the old leader's exact spot.
+    pub fn take_over(&self) -> ControlOutcome {
+        let Some(home) = self.home() else {
+            return self.start_playing();
+        };
+        let handing_over = matches!(home.standing(), Standing::Following { playing: true, .. });
+        let before = home.version();
+        match home.take_over() {
+            Play::Go => {}
+            refused => return self.not_played(refused),
+        }
+        let asked = std::time::Instant::now();
+        while handing_over && home.version() == before && asked.elapsed() < HANDOVER_WAIT {
+            if self.stop.wait_timeout(Duration::from_millis(100)) || home.look().is_err() {
+                break;
+            }
+        }
+        self.start_playing()
+    }
+
+    fn not_played(&self, refused: Play) -> ControlOutcome {
+        match refused {
+            Play::Ask(device) => {
+                ControlOutcome::noop("playing_elsewhere", format!("playing on {device}"))
+            }
+            _ => ControlOutcome::noop("service_away", "the Shows service can't be reached"),
+        }
+    }
+
+    /// This device leads: play, catching up first if home has moved since this
+    /// window last read it.
+    fn start_playing(&self) -> ControlOutcome {
+        if self.is_stale() {
+            self.play_on_load.store(true, Ordering::SeqCst);
+            return self.reload_round();
+        }
+        self.player.set_pause(false);
+        ControlOutcome::applied("playing", "playing")
+    }
+
+    fn is_stale(&self) -> bool {
+        self.home()
+            .is_some_and(|h| h.version() != self.loaded_version.load(Ordering::SeqCst))
+    }
+
+    /// Before a control that moves playback: take the lead, unless another
+    /// device is playing. `Some` is why the control doesn't go ahead.
+    fn claim(&self) -> Option<ControlOutcome> {
+        let home = self.home()?;
+        if home.leads() {
+            return None;
+        }
+        match home.play() {
+            Play::Go if self.is_stale() => {
+                self.reload_round();
+                Some(ControlOutcome::noop(
+                    "caught_up",
+                    "caught up with where you left off; try again from here",
+                ))
+            }
+            Play::Go => None,
+            refused => Some(self.not_played(refused)),
+        }
+    }
+
+    /// Tell the service where the leader is; called every few seconds, which
+    /// also keeps the lead. After a while cut off, this is what finds out
+    /// whether the lead still stands, so it comes before anything is sent.
+    pub fn beat(&self) {
+        let Some(home) = self.home() else {
+            return;
+        };
+        let place = self.place();
+        match home.beat(place.clone(), !self.player.paused()) {
+            Beat::Kept => {
+                self.loaded_version.store(home.version(), Ordering::SeqCst);
+                self.remember(place.or_else(|| home.place()));
+            }
+            Beat::Replaced(device) => {
+                let mine = self.kept.as_ref().and_then(|k| k.said().mine);
+                let alone = self.pending.count() + self.leaves.count() > 0 || mine.is_some();
+                self.apart.store(alone, Ordering::SeqCst);
+                self.player.set_pause(true);
+                self.player
+                    .show_text(&format!("Playing on {device} now"), 8000);
+                self.database_changed();
+            }
+            Beat::Away => {
+                if let (Some(place), Some(kept)) = (place, &self.kept) {
+                    kept.set_mine(place);
+                }
+            }
+            Beat::NotLeading => {}
+        }
+    }
+
+    /// Hear of every change at home until stopped.
+    pub fn follow_home(&self) {
+        let Some(home) = &self.home else { return };
+        let mut seen = None;
+        while !self.stop.is_set() {
+            let now = match self.home() {
+                Some(_) => home.next(seen.as_ref()).ok(),
+                None => None,
+            };
+            if let Some(now) = now {
+                if seen.as_ref() != Some(&now) && !self.is_offline() {
+                    self.heard(&now);
+                }
+                seen = Some(now);
+            } else {
+                // Offline or cut off: what changes meanwhile is asked anew.
+                seen = None;
+                self.stop.wait_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Who plays where, for the window to show.
+    pub fn lead_status(&self) -> serde_json::Value {
+        let Some(home) = &self.home else {
+            return serde_json::Value::Null;
+        };
+        let mut status = serde_json::to_value(home.standing()).unwrap_or_default();
+        if self.is_offline() {
+            status = serde_json::json!({"standing": "offline"});
+        }
+        status["apart"] = self.is_apart().into();
+        status
+    }
+
+    /// The service said how things stand. A device that has just lost the
+    /// lead stops and hands its exact spot over.
+    pub fn heard(&self, now: &Now) {
+        let Some(home) = self.home() else {
+            return;
+        };
+        if home.heard(now) {
+            let place = self.place();
+            self.player.set_pause(true);
+            home.hand_over(place);
+            let device = now.leader.as_deref().unwrap_or("another device");
+            self.player
+                .show_text(&format!("Playing on {device} now"), 8000);
+        }
+        self.remember(home.place());
+        self.database_changed();
+    }
+
     pub fn run(&self) {
         if let Some(cb) = &self.cb.on_status {
-            cb("fetching", "loading round from NAS database");
+            cb("fetching", "loading the round");
         }
         self.copier.spawn();
         self.run_loop();
@@ -633,6 +1225,17 @@ impl Runner {
     /// phone's: a round picked without them would offer episodes that have
     /// already been watched.
     fn next_round_from_db(&self) -> DbResult<(Option<String>, Vec<RoundEntry>, usize)> {
+        if let Some(home) = self.home() {
+            // Read before the round, so a move meanwhile shows as stale.
+            if home.standing() == Standing::Away {
+                home.open();
+            }
+            if let Ok(now) = home.look() {
+                self.settle_last_run(&now);
+                self.loaded_version.store(home.version(), Ordering::SeqCst);
+                self.remember(home.place());
+            }
+        }
         self.apply_pending()?;
         self.apply_pending_leaves();
         self.apply_inbox();
@@ -650,7 +1253,17 @@ impl Runner {
     /// This computer's chosen playlist, or the first by name when it has never
     /// chosen one.
     fn resolve_playlist(&self) -> DbResult<Option<String>> {
-        let playlist = self.choice.resolve(&self.replica)?;
+        // A device that follows is on the leader's playlist; its own choice
+        // stays saved for when it doesn't.
+        let followed = match self.replica.offline() {
+            // Offline there is one, the one the note was of.
+            Some(db) => db.playlists()?.into_iter().next(),
+            None => self.home().and_then(|h| h.followed_playlist()),
+        };
+        let playlist = match followed {
+            Some(playlist) => Some(playlist),
+            None => self.choice.resolve(&self.replica)?,
+        };
         *self.playlist.lock().unwrap() = playlist.clone();
         if let (Some(name), Some(cb)) = (&playlist, &self.cb.on_playlist) {
             cb(name);
@@ -673,6 +1286,9 @@ impl Runner {
     /// Play `name` from where it was left. The current episode's position is
     /// saved first, and its round stays in the database to resume later.
     pub fn select_playlist(&self, name: &str) -> ControlOutcome {
+        if let Some(refused) = self.claim() {
+            return refused;
+        }
         match self.replica.playlists() {
             Ok(known) if known.iter().any(|p| p == name) => {}
             Ok(_) => {
@@ -710,7 +1326,7 @@ impl Runner {
     /// only come from it. [`Runner::check_database`] ends the wait.
     fn wait_for_database(&self) {
         if let Some(cb) = &self.cb.on_status {
-            cb("fetching", "waiting for the NAS database");
+            cb("fetching", "waiting for home");
         }
         self.stop.wait_until(|| self.replica.is_reachable());
     }
@@ -721,11 +1337,28 @@ impl Runner {
     pub fn check_database(&self) -> Option<i64> {
         let was_reachable = self.replica.is_reachable();
         let revision = self.replica.revision().ok();
+        if let Some(home) = self.home() {
+            if revision.is_none() {
+                home.lost_touch();
+            }
+            // Whether the lead still stands decides what may be sent below.
+            match home.standing() {
+                Standing::CutOff if revision.is_some() => self.beat(),
+                Standing::Away if revision.is_some() => {
+                    home.open();
+                }
+                _ => {}
+            }
+        }
+        if revision.is_some() && self.unsettled.load(Ordering::SeqCst) {
+            // Not before the run loop has read home; it settles this first.
+            self.stop.wake();
+        }
         let reachable = revision.is_some();
         let seen = self.database_seen.swap(reachable, Ordering::SeqCst);
         if seen && !reachable {
             self.player.show_text(
-                "NAS unreachable: watched episodes are kept here until it returns",
+                "Can't reach home: watched episodes are kept here until it's back",
                 8000,
             );
         }
@@ -744,7 +1377,7 @@ impl Runner {
             self.reconcile();
             self.stop.wake();
             self.player
-                .show_text(&format!("NAS back, watched marks applied: {waiting}"), 5000);
+                .show_text(&format!("Home is back, watched episodes sent: {waiting}"), 5000);
         }
         self.apply_inbox();
         let changed = {
@@ -756,6 +1389,7 @@ impl Runner {
         if changed {
             self.refresh_watched();
         }
+        self.keep_note();
         revision
     }
 
@@ -767,6 +1401,7 @@ impl Runner {
         }
         let playing = self.inner.lock().unwrap().playing.clone();
         if let Some(cur) = playing
+            && self.leads()
             && let Err(e) = self
                 .replica
                 .set_round_playing(&cur.episode_id, &cur.playlist)
@@ -795,6 +1430,9 @@ impl Runner {
     /// going back to it carries on from there (P2). The jump never waits on
     /// the NAS, and never happens with the mark unrecorded.
     pub fn skip(&self) -> ControlOutcome {
+        if let Some(refused) = self.claim() {
+            return refused;
+        }
         let Some(cur) = self.current() else {
             self.player.skip();
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
@@ -819,6 +1457,9 @@ impl Runner {
     /// resume position: a finished episode replays from the start, a skipped
     /// one carries on from where it was skipped (P2).
     pub fn previous(&self) -> ControlOutcome {
+        if let Some(refused) = self.claim() {
+            return refused;
+        }
         if self.current().is_none() {
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
         }
@@ -844,27 +1485,30 @@ impl Runner {
         if !self.replica.is_reachable() {
             return ControlOutcome::failed(
                 "database_unavailable",
-                "the round was not reloaded: the NAS database is unreachable",
+                "the round was not reloaded: home can't be reached",
             );
         }
         log::info!("round reload requested");
         self.leave_now(LeaveReason::RoundReload);
         // Before the interrupt, so the loaded round's status can't land first.
         if let Some(cb) = &self.cb.on_status {
-            cb("fetching", "reloading the round from the NAS database");
+            cb("fetching", "reloading the round");
         }
         self.reloads.fetch_add(1, Ordering::SeqCst);
         self.stop.wake();
         self.player.playlist_clear();
         ControlOutcome::applied(
             "round_reload_requested",
-            "reloading the round from the NAS database",
+            "reloading the round",
         )
     }
 
     /// Defer the current show's pick: bump it locally (D1-D3, not watched), push,
     /// and jump forward.
     pub fn defer(&self) -> ControlOutcome {
+        if let Some(refused) = self.claim() {
+            return refused;
+        }
         let Some(cur) = self.current() else {
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
         };
@@ -903,6 +1547,9 @@ impl Runner {
 
     /// Play a specific show immediately by navigating to it in the current round playlist.
     pub fn play_show(&self, show_id: &str) -> ControlOutcome {
+        if let Some(refused) = self.claim() {
+            return refused;
+        }
         // The loaded round is mpv's playlist (M1), so this needs no database.
         let existing_pos = {
             let mut inner = self.inner.lock().unwrap();
@@ -1018,9 +1665,10 @@ impl Runner {
                 );
             }
         }
-        if let Err(e) = self
-            .replica
-            .set_round_playing(&cur.episode_id, &cur.playlist)
+        if self.leads()
+            && let Err(e) = self
+                .replica
+                .set_round_playing(&cur.episode_id, &cur.playlist)
         {
             log::warn!("playing entry not saved: {e}");
         }
@@ -1045,6 +1693,10 @@ impl Runner {
             Ok(pos) => Some((cur.episode_id.clone(), pos.unwrap_or(0.0))),
             Err(_) => None,
         };
+        self.note_due.store(true, Ordering::SeqCst);
+        if self.play_on_load.swap(false, Ordering::SeqCst) {
+            self.player.set_pause(false);
+        }
     }
 
     /// The now-playing episode reached its natural end — mark it watched (A1).
@@ -1090,6 +1742,9 @@ impl Runner {
     /// [`Runner::save_resume`]'s write. The place is the loaded file's: its
     /// time is the player's, whatever entry mpv has been asked for since.
     fn save_place(&self) {
+        if self.home().is_some() {
+            return self.beat();
+        }
         let Some(cur) = self.inner.lock().unwrap().playing.clone() else {
             return;
         };
@@ -1122,6 +1777,9 @@ impl Runner {
         self.inner.lock().unwrap().closed = true;
         self.save_place();
         self.leave_now(LeaveReason::Close);
+        if let Some(home) = self.home() {
+            home.close();
+        }
         self.copier.stop();
     }
 
@@ -1186,7 +1844,7 @@ impl Runner {
     /// Land every waiting leave in the database. Safe to repeat: a leave
     /// already there is not added again.
     fn apply_pending_leaves(&self) {
-        if self.leaves.count() == 0 {
+        if self.leaves.count() == 0 || self.holds() {
             return;
         }
         if let Err(e) = self
@@ -1252,7 +1910,10 @@ impl Runner {
     }
 
     fn compute_and_save_new_round(&self, playlist: &str) -> DbResult<Vec<RoundEntry>> {
-        self.take_in_new_files(playlist)?;
+        // Offline, the folders and the library they'd join are both at home.
+        if !self.is_offline() {
+            self.take_in_new_files(playlist)?;
+        }
         let round = self.fetch_round(playlist)?;
         if !round.is_empty() {
             let entries: Vec<(String, String, i32, String)> = round
@@ -1344,6 +2005,9 @@ impl Runner {
     /// Land every waiting mark in the database. Safe to repeat and to run on
     /// two computers: an episode already watched stays as it is (I3).
     fn apply_pending(&self) -> DbResult<()> {
+        if self.holds() {
+            return Ok(());
+        }
         let mut result = AdvanceResult::default();
         let mut applied = false;
         let outcome = self.pending.flush(|watch| {
@@ -1389,7 +2053,8 @@ impl Runner {
     /// does nothing. Its outcome goes to the status feed; a failure leaves the
     /// files where they are for the next look and never holds playback.
     fn apply_inbox(&self) {
-        let Some(inbox) = &self.inbox else {
+        // Offline, a mark applied would leave the inbox without reaching home.
+        let Some(inbox) = self.inbox.as_ref().filter(|_| !self.is_offline()) else {
             return;
         };
         let report = inbox.apply(&self.replica);
@@ -1694,6 +2359,10 @@ mod tests {
         }
         fn previous(&self) {
             self.prevs.fetch_add(1, Ordering::SeqCst);
+        }
+        fn set_pause(&self, _paused: bool) {}
+        fn paused(&self) -> bool {
+            false
         }
         fn time_pos(&self) -> Option<f64> {
             *self.time.lock().unwrap()
@@ -3600,7 +4269,7 @@ mod tests {
         let looping = run.clone();
         let worker = std::thread::spawn(move || looping.run_loop());
 
-        assert_eq!(next_message(&rx), "waiting for the NAS database");
+        assert_eq!(next_message(&rx), "waiting for home");
         assert_eq!(drained.load(Ordering::SeqCst), 0);
 
         nas.come_back();
@@ -3618,7 +4287,7 @@ mod tests {
         let (run, _, rx) = holding_run(r);
         let looping = run.clone();
         let worker = std::thread::spawn(move || looping.run_loop());
-        assert_eq!(next_message(&rx), "waiting for the NAS database");
+        assert_eq!(next_message(&rx), "waiting for home");
 
         // No check saw it down: this one reconnects on its own first read.
         run.check_database();

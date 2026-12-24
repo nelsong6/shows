@@ -7,9 +7,11 @@
 //! structs, no SQLite / GUI / network. The replica layer loads rows, calls
 //! these, and persists the results.
 
+use serde::{Deserialize, Serialize};
+
 use crate::ordering::{Candidate, Ordered, sort_round};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Episode {
     pub id: String,
     pub relative_path: String,
@@ -18,7 +20,7 @@ pub struct Episode {
     pub resume_pos: Option<f64>,    // seconds into the file, or None
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Show {
     pub id: String,
     pub playlist: String,

@@ -568,30 +568,46 @@ impl ControlServer {
         match path {
             "/remote/control" => self.remote_control(request),
             "/pause" => {
-                let mut did_explicit = false;
-                if let Some(query) = request.url().split('?').nth(1) {
-                    for pair in query.split('&') {
-                        if pair == "state=true" {
-                            self.with_player(|p| p.set_pause(true));
-                            did_explicit = true;
-                        } else if pair == "state=false" {
-                            self.with_player(|p| p.set_pause(false));
-                            did_explicit = true;
-                        }
-                    }
-                }
-                if !did_explicit {
-                    self.with_player(|p| p.toggle_pause());
-                }
-                respond_control_ok(
-                    request,
-                    "pause_updated",
-                    if did_explicit {
-                        "pause state updated"
+                // Asked for by the overlay as the state wanted, by others as a toggle.
+                let query = request.url().split('?').nth(1).unwrap_or_default();
+                let wanted = query.split('&').find_map(|pair| match pair {
+                    "state=true" => Some(true),
+                    "state=false" => Some(false),
+                    _ => None,
+                });
+                self.respond_runner_outcome(request, |r| {
+                    if wanted.unwrap_or_else(|| !r.is_paused()) {
+                        r.pause()
                     } else {
-                        "pause toggled"
-                    },
-                );
+                        r.play()
+                    }
+                });
+            }
+            "/home/take-over" => self.respond_runner_outcome(request, |r| r.take_over()),
+            "/home/offline" => {
+                let confirmed = read_body(&mut request)["confirmed"] == true;
+                self.respond_runner_outcome(request, |r| r.go_offline(confirmed));
+            }
+            "/home/check" => {
+                let runner = self.runner.lock().unwrap().clone();
+                match runner {
+                    Some(r) => {
+                        let found = json!(r.check_home());
+                        self.notify();
+                        respond_json(request, 200, &found);
+                    }
+                    None => self.respond_runner_outcome(request, |r| r.pause()),
+                }
+            }
+            "/home/bring" => {
+                match serde_json::from_value(read_body(&mut request)["choice"].clone()) {
+                    Ok(choice) => self.respond_runner_outcome(request, |r| r.bring_home(choice)),
+                    Err(e) => respond_json(
+                        request,
+                        400,
+                        &json!({"ok": false, "status": "unknown_choice", "message": e.to_string()}),
+                    ),
+                }
             }
             "/skip" => {
                 self.respond_runner_outcome(request, |r| r.skip());
@@ -1018,16 +1034,14 @@ impl ControlServer {
             Command::SelectPlaylist { playlist } => {
                 self.respond_runner_outcome(request, |r| r.select_playlist(&playlist))
             }
-            Command::Play {}
-            | Command::Pause {}
-            | Command::Seek { .. }
+            Command::Play {} => self.respond_runner_outcome(request, |r| r.play()),
+            Command::Pause {} => self.respond_runner_outcome(request, |r| r.pause()),
+            Command::Seek { .. }
             | Command::Volume { .. } => {
                 let result = {
                     let player = self.player.lock().unwrap();
                     match player.as_ref() {
                         Some(p) => match command {
-                            Command::Play {} => p.set_pause_confirmed(false),
-                            Command::Pause {} => p.set_pause_confirmed(true),
                             Command::Seek { seconds } => p.seek_confirmed(seconds),
                             Command::Volume { level } => p.set_volume_confirmed(level),
                             _ => unreachable!(),
@@ -1355,6 +1369,9 @@ impl ControlServer {
         if let Some(p) = self.player.lock().unwrap().as_ref() {
             status.insert("playback".into(), p.playback_state());
         }
+        if let Some(r) = self.runner.lock().unwrap().as_ref() {
+            status.insert("lead".into(), r.lead_status());
+        }
         status.insert("alerts".into(), status_alerts(&status));
         Value::Object(status)
     }
@@ -1392,7 +1409,10 @@ impl ControlServer {
         // A clone, so the control doesn't run under the lock every route needs.
         let runner = self.runner.lock().unwrap().clone();
         match runner.map(|r| f(&r)) {
-            Some(outcome) => respond_control_outcome(request, outcome),
+            Some(outcome) => {
+                self.notify();
+                respond_control_outcome(request, outcome);
+            }
             None => respond_json(
                 request,
                 503,
@@ -1412,7 +1432,7 @@ impl ControlServer {
     }
 
     fn notify_database_change(&self) {
-        // Mutations are already committed to the authoritative NAS database.
+        // Mutations are already committed at home.
         self.notify();
     }
 
@@ -1713,8 +1733,8 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
             .unwrap_or(0);
         alerts.push(json!({
             "level": "warning",
-            "title": "NAS database unreachable",
-            "message": format!("Playback continues. Watched marks waiting here: {waiting}. A new round has to wait for the NAS."),
+            "title": "Can't reach home",
+            "message": format!("Playback continues. Watched marks waiting here: {waiting}. A new round has to wait until home is back."),
             "detail": database.get("error").and_then(Value::as_str).unwrap_or(""),
         }));
     } else if let Some(inbox) = database
@@ -2355,7 +2375,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
 
         let alerts = status_alerts(&status);
 
-        assert_eq!(alerts[0]["title"], "NAS database unreachable");
+        assert_eq!(alerts[0]["title"], "Can't reach home");
         assert!(
             alerts[0]["message"]
                 .as_str()

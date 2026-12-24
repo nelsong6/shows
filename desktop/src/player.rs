@@ -557,6 +557,12 @@ impl PlayerOps for Player {
         self.handle.command(&["playlist-prev", "weak"]);
         self.release_if_moved();
     }
+    fn set_pause(&self, paused: bool) {
+        Player::set_pause(self, paused);
+    }
+    fn paused(&self) -> bool {
+        self.handle.get_property("pause").as_deref() == Some("yes")
+    }
     fn time_pos(&self) -> Option<f64> {
         self.prop_f64("time-pos")
     }

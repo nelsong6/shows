@@ -1,0 +1,19 @@
+[package]
+name = "shows-server"
+version = "0.1.0"
+edition = "2024"
+description = "The Shows service: holds the one library and says which device leads"
+publish = false
+
+[dependencies]
+shows-core = { version = "0.1.0", path = "../core" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+chrono = "0.4.44"
+log = "0.4.30"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+ureq = "3.3.0"

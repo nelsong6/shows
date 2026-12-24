@@ -1,0 +1,32 @@
+# The pod release/image.sh makes the service's image in, on the build node, and deletes after.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: image
+  namespace: shows
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 1800
+  serviceAccountName: forgejo-shows-images
+  automountServiceAccountToken: false
+  nodeSelector:
+    home.romaine.life/node: ci
+  tolerations:
+    - {key: home.romaine.life/node, value: ci, effect: NoSchedule}
+  containers:
+    - name: image
+      image: artifacts.home.romaine.life/dockerhub/library/rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
+      command: [bash, -c, "until [ -e /w/given ]; do sleep 1; done; bash /w/src/release/image-inside.sh > /w/log 2>&1; echo $? > /w/ended; sleep 600"]
+      resources:
+        requests: {cpu: 500m, memory: 1Gi}
+        limits: {cpu: "4", memory: 4Gi}
+      volumeMounts:
+        - {name: w, mountPath: /w}
+        - {name: bao, mountPath: /run/bao, readOnly: true}
+  volumes:
+    - name: w
+      emptyDir: {}
+    - name: bao
+      projected:
+        sources:
+          - serviceAccountToken: {path: token, audience: https://bao.home.romaine.life, expirationSeconds: 3600}

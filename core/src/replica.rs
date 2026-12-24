@@ -14,17 +14,23 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
     params_from_iter,
 };
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::calls::{self, HOME_ONLY};
 use crate::engine::{self, Episode, Show};
+use crate::leader::Leadership;
 use crate::leaves::{LeaveReason, PlaybackLeave};
+use crate::pending::PendingWatch;
+use crate::service::{CallError, Service};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS shows (
@@ -167,7 +173,7 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodePlaybackPreferences {
     pub subtitle_track: Option<String>,
     pub audio_track: Option<String>,
@@ -209,6 +215,11 @@ impl Default for LeaveCap {
 }
 
 pub struct Replica {
+    /// Where the library is asked for when a service holds it; `None` for the
+    /// file at `path`, which the service itself opens.
+    service: Option<Arc<Service>>,
+    /// What answers in the service's place in offline mode ([`crate::away`]).
+    offline: Mutex<Option<Arc<Replica>>>,
     path: String,
     leave_cap: Mutex<LeaveCap>,
     /// How a connection is opened: read-write normally, read-only for a
@@ -245,6 +256,13 @@ fn unreachable_error() -> DbError {
     rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
         Some("the database is unreachable".into()),
+    )
+}
+
+fn refused(why: String) -> DbError {
+    DbError::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(why),
     )
 }
 
@@ -305,6 +323,70 @@ impl Replica {
         Ok(replica)
     }
 
+    /// The library `service` holds. Like [`Replica::connect`], a service that
+    /// can't be reached still gives a replica, and [`Replica::revision`] is
+    /// what notices it coming back.
+    pub fn remote(service: Arc<Service>) -> Replica {
+        let mut replica = Replica::unconnected(service.address(), OpenFlags::default());
+        replica.service = Some(service);
+        let _ = replica.revision();
+        replica
+    }
+
+    /// The service's answer to the call `name`, or `None` when this replica is
+    /// the file and answers for itself. Only [`Replica::revision`] tries a
+    /// service known to be away, so other calls fail at once meanwhile.
+    fn ask<T: DeserializeOwned>(&self, name: &str, args: impl Serialize) -> Option<DbResult<T>> {
+        let service = self.service.as_ref()?;
+        if let Some(db) = self.offline() {
+            let answer = if HOME_ONLY.contains(&name) {
+                Err("that has to wait until this device checks home".to_string())
+            } else {
+                serde_json::to_value(args)
+                    .map_err(|e| e.to_string())
+                    .and_then(|args| calls::answer(&db, name, args))
+                    .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()))
+            };
+            return Some(answer.map_err(refused));
+        }
+        if name != "revision" && !self.is_reachable() {
+            return Some(Err(unreachable_error()));
+        }
+        Some(match service.call(name, args) {
+            Ok(answer) => {
+                *lock(&self.last_failure) = None;
+                if !self.reachable.swap(true, Ordering::SeqCst) {
+                    log::info!("the Shows service at {} answers", self.path);
+                }
+                Ok(answer)
+            }
+            Err(CallError::Unreachable(why)) => {
+                let error = DbError::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+                    Some(why),
+                );
+                self.record_failure(&error);
+                Err(error)
+            }
+            // The service is there and said no: the call failed, not the link.
+            Err(CallError::Refused(why)) => Err(refused(why)),
+        })
+    }
+
+    /// Write a whole, consistent copy of the database to the new file `to`.
+    pub fn copy_to(&self, to: &str) -> DbResult<()> {
+        self.with_conn(|conn| conn.execute("VACUUM INTO ?1", params![to]).map(|_| ()))
+    }
+
+    /// Who leads, as last stored; see [`crate::leader`].
+    pub fn leadership(&self) -> DbResult<Leadership> {
+        Ok(self.meta("leadership")?.unwrap_or_default())
+    }
+
+    pub fn save_leadership(&self, leadership: &Leadership) -> DbResult<()> {
+        self.set_meta("leadership", leadership)
+    }
+
     /// An error naming what SQLite found wrong with the file, if anything.
     pub fn quick_check(&self) -> DbResult<()> {
         self.with_conn(|conn| {
@@ -321,6 +403,8 @@ impl Replica {
 
     fn unconnected(path: &str, flags: OpenFlags) -> Replica {
         Replica {
+            service: None,
+            offline: Mutex::new(None),
             path: path.to_string(),
             leave_cap: Mutex::new(LeaveCap::default()),
             flags,
@@ -394,6 +478,9 @@ impl Replica {
     /// noticed coming back: it reconnects, outside the lock so other calls keep
     /// failing fast while the network decides.
     pub fn revision(&self) -> DbResult<i64> {
+        if let Some(answer) = self.ask("revision", ()) {
+            return answer;
+        }
         let connected = lock(&self.connection).is_some();
         if !connected {
             match self.reopen() {
@@ -418,32 +505,120 @@ impl Replica {
 
     #[cfg(test)]
     pub fn seed_test_shows(&self, shows: &[Show]) {
-        let mut guard = self.connection.lock().unwrap();
-        let conn = guard.as_mut().expect("test database is open");
-        let tx = conn.transaction().expect("begin test seed");
+        self.add_shows(shows).expect("seed shows");
+    }
+
+    /// Add `shows` as they are, their ids and marks included.
+    pub(crate) fn add_shows(&self, shows: &[Show]) -> DbResult<()> {
         let updated_at = now();
-        for show in shows {
-            tx.execute(
-                "INSERT INTO shows(id,playlist,name,root_path,date_added,removed_at,updated_at,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-                params![show.id, show.playlist, show.name, show.root_path, show.date_added, show.removed_at, updated_at],
-            )
-            .expect("seed show");
-            if show.kept_when_finished {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            for show in shows {
                 tx.execute(
-                    "INSERT INTO shows_kept_when_finished(show_id) VALUES(?1)",
-                    params![show.id],
-                )
-                .expect("seed kept show");
+                    "INSERT INTO shows(id,playlist,name,root_path,date_added,removed_at,updated_at,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
+                    params![show.id, show.playlist, show.name, show.root_path, show.date_added, show.removed_at, updated_at],
+                )?;
+                if show.kept_when_finished {
+                    tx.execute(
+                        "INSERT INTO shows_kept_when_finished(show_id) VALUES(?1)",
+                        params![show.id],
+                    )?;
+                }
+                for episode in &show.episodes {
+                    tx.execute(
+                        "INSERT INTO episodes(id,show_id,relative_path,position,watched_at,resume_pos,updated_at,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
+                        params![episode.id, show.id, episode.relative_path, episode.position, episode.watched_at, episode.resume_pos, updated_at],
+                    )?;
+                }
             }
-            for episode in &show.episodes {
-                tx.execute(
-                    "INSERT INTO episodes(id,show_id,relative_path,position,watched_at,resume_pos,updated_at,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-                    params![episode.id, show.id, episode.relative_path, episode.position, episode.watched_at, episode.resume_pos, updated_at],
-                )
-                .expect("seed episode");
-            }
+            tx.commit()
+        })
+    }
+
+    // ── offline mode ─────────────────────────────────────────────────────
+    /// Answer from `db` instead of the service until [`Replica::go_home`].
+    pub fn go_offline(&self, db: Arc<Replica>) {
+        *lock(&self.offline) = Some(db);
+        *lock(&self.last_failure) = None;
+        self.reachable.store(true, Ordering::SeqCst);
+    }
+
+    /// Ask the service again. Returns what offline mode answered from.
+    pub fn go_home(&self) -> Option<Arc<Replica>> {
+        let db = lock(&self.offline).take();
+        if db.is_some() {
+            self.reachable.store(false, Ordering::SeqCst);
+            let _ = self.revision();
         }
-        tx.commit().expect("commit test seed");
+        db
+    }
+
+    pub fn offline(&self) -> Option<Arc<Replica>> {
+        lock(&self.offline).clone()
+    }
+
+    /// The episodes marked watched in this file, oldest first, as marks to land
+    /// elsewhere.
+    pub(crate) fn watched_here(&self) -> DbResult<Vec<PendingWatch>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT h.show_id, h.episode_id, s.playlist, h.played_at, e.resume_pos \
+                 FROM watch_history h JOIN shows s ON s.id=h.show_id \
+                 JOIN episodes e ON e.id=h.episode_id ORDER BY h.played_at, h.rowid",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(PendingWatch {
+                    show_id: r.get(0)?,
+                    episode_id: r.get(1)?,
+                    playlist: r.get(2)?,
+                    watched_at: r.get(3)?,
+                    resume_pos: r.get(4)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
+    pub(crate) fn forget_history(&self) -> DbResult<()> {
+        self.with_conn(|conn| conn.execute("DELETE FROM watch_history", []).map(|_| ()))
+    }
+
+    pub(crate) fn all_leaves(&self) -> DbResult<Vec<PlaybackLeave>> {
+        let left: Vec<String> = self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT DISTINCT episode_id FROM playback_leaves")?;
+            stmt.query_map([], |r| r.get(0))?.collect()
+        })?;
+        let mut all = Vec::new();
+        for episode in left {
+            all.extend(self.leaves(&episode)?);
+        }
+        Ok(all)
+    }
+
+    pub(crate) fn meta<T: DeserializeOwned>(&self, key: &str) -> DbResult<Option<T>> {
+        let stored: Option<String> = self.with_conn(|conn| {
+            conn.query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+        })?;
+        stored
+            .map(|text| serde_json::from_str(&text))
+            .transpose()
+            .map_err(|e| DbError::ToSqlConversionFailure(Box::new(e)))
+    }
+
+    pub(crate) fn set_meta(&self, key: &str, value: &impl Serialize) -> DbResult<()> {
+        let text = serde_json::to_string(value)
+            .map_err(|e| DbError::ToSqlConversionFailure(Box::new(e)))?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, text],
+            )
+            .map(|_| ())
+        })
     }
 
     /// Lose the connection the way a dropped share does, for tests.
@@ -457,6 +632,9 @@ impl Replica {
     /// Non-removed shows in `playlist`, with episodes — the input to
     /// [`engine::next_round`].
     pub fn active_shows(&self, playlist: &str) -> DbResult<Vec<Show>> {
+        if let Some(answer) = self.ask("active_shows", (playlist,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT id FROM shows WHERE removed_at IS NULL AND playlist=?1")?;
@@ -469,6 +647,9 @@ impl Replica {
 
     /// Every playlist holding a non-removed show, by name.
     pub fn playlists(&self) -> DbResult<Vec<String>> {
+        if let Some(answer) = self.ask("playlists", ()) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT playlist FROM shows WHERE removed_at IS NULL ORDER BY playlist",
@@ -479,6 +660,9 @@ impl Replica {
     }
 
     pub fn all_shows(&self) -> DbResult<Vec<Show>> {
+        if let Some(answer) = self.ask("all_shows", ()) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT id FROM shows WHERE removed_at IS NULL")?;
             let ids = stmt
@@ -489,6 +673,9 @@ impl Replica {
     }
 
     pub fn show(&self, show_id: &str) -> DbResult<Option<Show>> {
+        if let Some(answer) = self.ask("show", (show_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| load_show(conn, show_id))
     }
 
@@ -497,6 +684,9 @@ impl Replica {
         &self,
         episode_ids: &[String],
     ) -> DbResult<std::collections::HashSet<String>> {
+        if let Some(answer) = self.ask("watched_among", (episode_ids,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT 1 FROM episodes WHERE id=?1 AND watched_at IS NOT NULL")?;
@@ -511,6 +701,9 @@ impl Replica {
     }
 
     pub fn resume_pos(&self, episode_id: &str) -> DbResult<Option<f64>> {
+        if let Some(answer) = self.ask("resume_pos", (episode_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             Ok(conn
                 .query_row(
@@ -524,6 +717,9 @@ impl Replica {
     }
 
     pub fn playback_preferences(&self, episode_id: &str) -> DbResult<EpisodePlaybackPreferences> {
+        if let Some(answer) = self.ask("playback_preferences", (episode_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             Ok(conn
                 .query_row(
@@ -542,6 +738,9 @@ impl Replica {
     }
 
     pub fn get_volume(&self) -> DbResult<Option<f64>> {
+        if let Some(answer) = self.ask("get_volume", ()) {
+            return answer;
+        }
         self.with_conn(|conn| {
             Ok(conn
                 .query_row("SELECT value FROM meta WHERE key = 'volume'", [], |r| {
@@ -553,6 +752,9 @@ impl Replica {
     }
 
     pub fn set_volume(&self, vol: f64) -> DbResult<()> {
+        if let Some(answer) = self.ask("set_volume", (vol,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('volume', ?1)
@@ -577,6 +779,9 @@ impl Replica {
     /// and an already-watched episode left as it was (I3). Returns how many were newly
     /// marked and the IDs no episode has.
     pub fn advance_episodes(&self, episode_ids: &[String]) -> DbResult<(usize, Vec<String>)> {
+        if let Some(answer) = self.ask("advance_episodes", (episode_ids,)) {
+            return answer;
+        }
         let mut entries = Vec::new();
         let mut unknown = Vec::new();
         self.with_conn(|conn| {
@@ -615,6 +820,9 @@ impl Replica {
         at: &str,
         left_at: Option<f64>,
     ) -> DbResult<(usize, Vec<String>)> {
+        if let Some(answer) = self.ask("advance_at", (entries, at, left_at)) {
+            return answer;
+        }
         let mut by_show: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (sid, eid) in entries {
             by_show.entry(sid.clone()).or_default().push(eid.clone());
@@ -665,6 +873,9 @@ impl Replica {
     }
 
     pub fn defer(&self, show_id: &str, episode_id: &str) -> DbResult<bool> {
+        if let Some(answer) = self.ask("defer", (show_id, episode_id)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -690,6 +901,9 @@ impl Replica {
     }
 
     pub fn set_resume(&self, episode_id: &str, pos: Option<f64>) -> DbResult<()> {
+        if let Some(answer) = self.ask("set_resume", (episode_id, pos)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| write_resume(conn, episode_id, pos, &now))
     }
@@ -700,6 +914,9 @@ impl Replica {
     /// episode watched meanwhile. Returns whether the episode is unwatched and
     /// now holds `pos`; false for a watched or unknown episode.
     pub fn set_resume_if_unwatched(&self, episode_id: &str, pos: f64) -> DbResult<bool> {
+        if let Some(answer) = self.ask("set_resume_if_unwatched", (episode_id, pos)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -725,10 +942,16 @@ impl Replica {
     }
 
     pub fn set_subtitle_track(&self, episode_id: &str, sid: &str) -> DbResult<()> {
+        if let Some(answer) = self.ask("set_subtitle_track", (episode_id, sid)) {
+            return answer;
+        }
         self.set_playback_preference(episode_id, "subtitle_track", sid)
     }
 
     pub fn set_audio_track(&self, episode_id: &str, aid: &str) -> DbResult<()> {
+        if let Some(answer) = self.ask("set_audio_track", (episode_id, aid)) {
+            return answer;
+        }
         self.set_playback_preference(episode_id, "audio_track", aid)
     }
 
@@ -762,6 +985,9 @@ impl Replica {
     /// changes nothing: its id is already there. Every
     /// [`LeaveCap::check_every`]th row also holds the table to its cap.
     pub fn record_leave(&self, leave: &PlaybackLeave) -> DbResult<()> {
+        if let Some(answer) = self.ask("record_leave", (leave,)) {
+            return answer;
+        }
         let cap = *lock(&self.leave_cap);
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -796,6 +1022,9 @@ impl Replica {
 
     /// Every leave of an episode, oldest first.
     pub fn leaves(&self, episode_id: &str) -> DbResult<Vec<PlaybackLeave>> {
+        if let Some(answer) = self.ask("leaves", (episode_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id,episode_id,show_id,relative_path,playlist,position,duration,reason,computer,left_at \
@@ -834,6 +1063,9 @@ impl Replica {
         root_path: &str,
         episodes: &[String],
     ) -> DbResult<String> {
+        if let Some(answer) = self.ask("create_show", (playlist, name, root_path, episodes)) {
+            return answer;
+        }
         let now = now();
         let sid = Uuid::new_v4().to_string();
         self.with_conn(|conn| {
@@ -860,6 +1092,9 @@ impl Replica {
         root_path: Option<&str>,
         playlist: Option<&str>,
     ) -> DbResult<bool> {
+        if let Some(answer) = self.ask("update_show", (show_id, name, root_path, playlist)) {
+            return answer;
+        }
         let now = now();
         let mut sets: Vec<&str> = Vec::new();
         let mut vals: Vec<String> = Vec::new();
@@ -888,6 +1123,9 @@ impl Replica {
     /// Tombstone a show (removes it from rotation). Soft-delete — the engine
     /// skips removed shows.
     pub fn remove_show(&self, show_id: &str) -> DbResult<bool> {
+        if let Some(answer) = self.ask("remove_show", (show_id,)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let n = conn.execute(
@@ -900,6 +1138,9 @@ impl Replica {
 
     /// Mark all episodes of a show as watched, and tombstone/remove the show.
     pub fn mark_show_watched(&self, show_id: &str) -> DbResult<bool> {
+        if let Some(answer) = self.ask("mark_show_watched", (show_id,)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -935,6 +1176,9 @@ impl Replica {
 
     /// Mark all episodes of a show as unwatched, reset resume positions, and restore the show.
     pub fn mark_show_unwatched(&self, show_id: &str) -> DbResult<()> {
+        if let Some(answer) = self.ask("mark_show_unwatched", (show_id,)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -957,6 +1201,9 @@ impl Replica {
     /// Every non-removed show's `(id, root_path)`, for keeping one show's
     /// files out of another's scan ([`crate::scan::outside_other_shows`]).
     pub fn show_roots(&self) -> DbResult<Vec<(String, String)>> {
+        if let Some(answer) = self.ask("show_roots", ()) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT id, root_path FROM shows WHERE removed_at IS NULL")?;
@@ -981,6 +1228,9 @@ impl Replica {
     /// (I5, K2). Nothing already stored moves or goes. Returns how many were
     /// added.
     pub fn take_in_new_files(&self, show_id: &str, sorted_rels: &[String]) -> DbResult<usize> {
+        if let Some(answer) = self.ask("take_in_new_files", (show_id, sorted_rels)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1014,6 +1264,9 @@ impl Replica {
     /// ([`crate::scan::is_extra`]) are removed with their round entries, so a
     /// show added before the scan skipped them stops playing them.
     pub fn rescan_episodes(&self, show_id: &str, sorted_rels: &[String]) -> DbResult<Vec<String>> {
+        if let Some(answer) = self.ask("rescan_episodes", (show_id, sorted_rels)) {
+            return answer;
+        }
         if sorted_rels.is_empty() {
             return Ok(Vec::new());
         }
@@ -1068,6 +1321,9 @@ impl Replica {
     }
 
     pub fn mark_episodes_watched(&self, show_id: &str, episode_ids: &[String]) -> DbResult<()> {
+        if let Some(answer) = self.ask("mark_episodes_watched", (show_id, episode_ids)) {
+            return answer;
+        }
         if episode_ids.is_empty() {
             return Ok(());
         }
@@ -1102,6 +1358,9 @@ impl Replica {
 
     /// Relative paths already known for a show — for diffing a rescan.
     pub fn episode_paths(&self, show_id: &str) -> DbResult<HashSet<String>> {
+        if let Some(answer) = self.ask("episode_paths", (show_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt = conn.prepare("SELECT relative_path FROM episodes WHERE show_id=?1")?;
             stmt.query_map(params![show_id], |r| r.get::<_, String>(0))?
@@ -1110,6 +1369,9 @@ impl Replica {
     }
 
     pub fn get_round_queue(&self) -> DbResult<Vec<RoundQueueRow>> {
+        if let Some(answer) = self.ask("get_round_queue", ()) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT episode_id, show_id, play_order, state, playlist, updated_at, dirty FROM round_queue ORDER BY play_order",
@@ -1138,6 +1400,9 @@ impl Replica {
         entries: &[(String, String, i32, String)],
         updated_at: &str,
     ) -> DbResult<()> {
+        if let Some(answer) = self.ask("save_round_queue", (playlist, entries, updated_at)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
@@ -1166,6 +1431,9 @@ impl Replica {
         state: &str,
         playlist: &str,
     ) -> DbResult<()> {
+        if let Some(answer) = self.ask("update_round_entry_state", (episode_id, state, playlist)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1185,6 +1453,9 @@ impl Replica {
     /// `playlist` returns to `watched` or `pending` by its episode's watched
     /// status, in the same transaction.
     pub fn set_round_playing(&self, episode_id: &str, playlist: &str) -> DbResult<()> {
+        if let Some(answer) = self.ask("set_round_playing", (episode_id, playlist)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1199,6 +1470,9 @@ impl Replica {
     /// what differs, and leaves the marker alone when the episode has no entry
     /// in that playlist's round.
     pub fn save_place(&self, episode_id: &str, playlist: &str, pos: f64) -> DbResult<()> {
+        if let Some(answer) = self.ask("save_place", (episode_id, playlist, pos)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1218,6 +1492,9 @@ impl Replica {
     }
 
     pub fn remove_round_entry(&self, episode_id: &str) -> DbResult<Option<(String, String)>> {
+        if let Some(answer) = self.ask("remove_round_entry", (episode_id,)) {
+            return answer;
+        }
         let now = now();
         self.with_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1265,6 +1542,9 @@ impl Replica {
 
     /// Watch-history rows for a show, oldest first.
     pub fn show_history(&self, show_id: &str) -> DbResult<Vec<Value>> {
+        if let Some(answer) = self.ask("show_history", (show_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT episode_id, relative_path, played_at FROM watch_history WHERE show_id=?1 ORDER BY played_at",
@@ -1283,6 +1563,9 @@ impl Replica {
     /// The "just finished" payload for a tombstoned show — name, date added, and
     /// last play time — for the overlay reveal.
     pub fn reveal(&self, show_id: &str) -> DbResult<Value> {
+        if let Some(answer) = self.ask("reveal", (show_id,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let s: Option<(String, Option<String>)> = conn
                 .query_row(
@@ -1312,6 +1595,9 @@ impl Replica {
     /// Library + watch stats for the dashboard: totals, per-show progress,
     /// recent activity, and per-day heatmap.
     pub fn stats(&self, playlist: &str) -> DbResult<Value> {
+        if let Some(answer) = self.ask("stats", (playlist,)) {
+            return answer;
+        }
         self.with_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT id, name, playlist, removed_at FROM shows WHERE playlist=?1")?;

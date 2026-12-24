@@ -1,0 +1,70 @@
+# The image is pinned here by release/image.sh; a push to main is a deploy.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shows
+spec:
+  replicas: 1
+  # One at a time: the library is a SQLite file on the volume, and there is one leader.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: shows
+  template:
+    metadata:
+      labels:
+        app: shows
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 10
+      imagePullSecrets:
+        - name: forgejo-registry
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shows
+          image: IMAGE
+          env:
+            - name: SHOWS_DB
+              value: /data/shows.db
+            - name: SHOWS_LISTEN
+              value: 0.0.0.0:8080
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            # SQLite's temporary files, and `shows-server backup`'s copy.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

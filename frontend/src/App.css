@@ -2140,3 +2140,70 @@ ul.queue li .q-cache {
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+
+/* Who plays: the question, and the reminder that something waits for home. */
+.home-question,
+.home-pill {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  background: color-mix(in srgb, var(--bg-deep) 94%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg);
+  pointer-events: auto;
+  z-index: 2000;
+}
+.home-question {
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(460px, calc(100vw - 32px));
+  padding: 18px 20px;
+}
+.home-question-title {
+  font-size: 16px;
+}
+.home-question-detail {
+  font-size: 13px;
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+.home-question-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.home-question button,
+.home-pill button {
+  padding: 9px 14px;
+  background: color-mix(in srgb, var(--fg) 12%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.home-question button:hover,
+.home-question button:focus-visible,
+.home-pill button:hover {
+  background: color-mix(in srgb, var(--fg) 22%, transparent);
+}
+.home-question button.quiet {
+  background: transparent;
+}
+.home-pill {
+  top: 44px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px 6px 14px;
+  font-size: 13px;
+}
+.home-pill button {
+  padding: 5px 12px;
+}

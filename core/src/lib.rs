@@ -7,9 +7,13 @@
 //! discipline.
 #![forbid(unsafe_code)]
 
+pub mod away;
+pub mod calls;
 pub mod copier;
 pub mod engine;
+pub mod home;
 pub mod inbox;
+pub mod leader;
 pub mod leaves;
 pub mod nas;
 pub mod ordering;
@@ -19,4 +23,6 @@ pub mod remote_token;
 pub mod replica;
 pub mod runner;
 pub mod scan;
+pub mod service;
+pub mod sign_in;
 pub mod trip;

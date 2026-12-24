@@ -14,6 +14,7 @@ const playing = {
   maximized: false,
   dashboardOpen: false,
   databaseReachable: true,
+  waitingForHome: false,
   playlist: 'nelson',
   playlists: ['nelson', 'kids'],
   round: [
@@ -62,7 +63,15 @@ test('catch up runs whenever the database answers', () => {
   const idle = paletteCommands({...playing, roundActive: false, hasPlayback: false, round: []});
   assert.equal(idle.find((c) => c.id === 'catch-up').unavailable, undefined, 'a drained or blocked playlist can catch up');
   const offline = paletteCommands({...playing, databaseReachable: false});
-  assert.equal(offline.find((c) => c.id === 'catch-up').unavailable, 'the NAS database is unreachable');
+  assert.equal(offline.find((c) => c.id === 'catch-up').unavailable, "home can't be reached");
+});
+
+test('the palette offers offline mode, or the way back from it', () => {
+  const ids = (state) => paletteCommands({...playing, ...state}).map((c) => c.id);
+  assert.ok(ids({waitingForHome: false}).includes('offline'));
+  assert.ok(!ids({waitingForHome: false}).includes('check-home'));
+  assert.ok(ids({waitingForHome: true}).includes('check-home'));
+  assert.ok(!ids({waitingForHome: true}).includes('offline'));
 });
 
 test('names follow the current state', () => {

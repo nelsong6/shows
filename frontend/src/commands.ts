@@ -13,6 +13,8 @@ export type CommandState = {
   maximized: boolean;
   dashboardOpen: boolean;
   databaseReachable: boolean;
+  // Playing on its own by choice, or holding what was watched while cut off.
+  waitingForHome: boolean;
   playlist: string;
   playlists: string[];
   round: {show_id: string; show_name: string; playlist?: string}[];
@@ -69,8 +71,11 @@ export function paletteCommands(s: CommandState): Command[] {
       id: 'catch-up',
       name: 'Catch up',
       description: 'Pick up where another computer left this playlist',
-      unavailable: s.databaseReachable ? undefined : 'the NAS database is unreachable',
+      unavailable: s.databaseReachable ? undefined : "home can't be reached",
     },
+    s.waitingForHome
+      ? {id: 'check-home', name: 'Check home', description: 'Take what you watched here home'}
+      : {id: 'offline', name: 'Play offline', description: 'Play on this device alone until you check home'},
     {id: 'back', name: 'Seek back 10 seconds', description: 'Rewind this episode', unavailable: playback},
     {id: 'forward', name: 'Seek forward 10 seconds', description: 'Skip ahead in this episode', unavailable: playback},
     {id: 'louder', name: 'Volume up', description: 'Raise the volume by 5', unavailable: playback},
