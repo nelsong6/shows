@@ -10,11 +10,11 @@ When extending a feature documented at `docs/feature-contracts/`, name the affec
 
 ## Architecture
 
-The Rust desktop is the engine. Round selection, advance, defer, resume, library management, and watch history run directly against the authoritative SQLite database on the NAS, normally `S:\shows.db`:
+The Rust desktop is the engine. Round selection, advance, defer, resume, library management, and watch history run in the player, against the library the Shows service holds (`https://shows.home.romaine.life`, `server/`; `SHOWS_SERVICE` overrides it). See `docs/feature-contracts/one-leader.md`:
 
-- `SHOWS_SHARED_DB` overrides the shared database path.
-- There is no local database replica, dirty-row preference, or manual sync. The local write paths are the pending lists of watched marks and leaves described under "Shared database and concurrency", and the inbox the phone's marks come home through. The phone alone carries a read-only snapshot of the database, to work out its rounds away from home ("Trip" in `docs/feature-contracts/round-and-advance.md`).
-- SQLite commit order is authoritative when multiple computers write.
+- Only the service opens `shows.db`. A player's `Replica` is remote: each read or transaction is one call (`core/src/calls.rs`, `service.rs`), and a write carries the lead's term, so a device that lost the lead can't write.
+- No device keeps a copy of the library. What a player keeps is the last round, spot and what comes next (`core/src/away.rs`), which offline mode plays from once a person has confirmed it. The local write paths are the pending lists of watched marks and leaves described under "Shared database and concurrency", and the inbox the phone's marks come home through. The phone alone carries a read-only snapshot of the database, to work out its rounds away from home ("Trip" in `docs/feature-contracts/round-and-advance.md`).
+- One device leads at a time, and the service alone says which.
 - Database triggers increment a shared revision; running apps watch it so externally committed edits refresh their status consumers.
 - Playback reads media from the playlist's own folder in `D:\Downloads\Watching`: each episode's load waits only for its own file, and a background copier keeps the episode playing and the next four copied from the NAS, into the next round when this one is nearly done (`core/src/copier.rs`). Each playlist's files stay cached while another plays. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
 
@@ -32,7 +32,13 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     nas.rs            where the library's S:\ paths are on this computer
     scan.rs           folder scanning and episode discovery
     copier.rs         copies the round's next episodes into the watching cache
-    replica.rs        authoritative SQLite schema, reads, and transactions
+    replica.rs        the library: SQLite schema, reads and transactions, or the service's
+    calls.rs          the reads and transactions the service answers
+    service.rs        the player's connection to the service
+    leader.rs         who leads, and by which term
+    home.rs           this device's side of it: open, take over, beat, lost touch
+    away.rs           what is kept for offline mode, and bringing it back
+    sign_in.rs        this PC's sign-in to the service (OpenBao)
     pending.rs        local lists of writes on their way to the database
     leaves.rs         where playback left each episode (the append-only playback_leaves record)
     trip.rs           the phone's coming rounds, from a read-only snapshot
@@ -41,6 +47,9 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     engine.rs         pure round/advance/defer engine
     runner.rs         round-robin runner and local media cache orchestration
     model.rs          persisted row types
+server/               shows-server: the service that holds shows.db and the lead
+k8s/                  the service on the home cluster (Argo CD syncs it from main)
+release/image.sh      makes, tests and pins the service's image
 desktop/              shows-desktop; the window and the only unsafe code
   build.rs            builds the React overlay into a release
   src/
@@ -74,9 +83,9 @@ This reproduces the legacy PowerShell ordering bit-for-bit. See `docs/feature-co
 
 ## Shared database and concurrency
 
-Multiple computers may update the NAS database. Keep multi-statement mutations transactional and preserve last-commit-wins behavior. The local media cache is disposable and must never become a database authority.
+The service holds the database, and several devices call it. Keep multi-statement mutations transactional and preserve last-commit-wins behavior. The local media cache is disposable and must never become a database authority.
 
-The database is on a network share, so every `Replica` call can fail and returns the error; a dead connection is replaced, and failures never panic. Watched marks and leaves (the record of where playback left each episode, `core/src/leaves.rs`) are the things allowed to wait locally: each goes through a small pending list (`core/src/pending.rs`) on its way to the database, so playback continues through a NAS outage and they land when it returns. Applying a mark or a leave twice changes nothing, which makes that safe across computers. Two clients that drift reconcile on return, and it need not be perfect. Everything else fails explicitly while the database is unreachable. See "Database outages" in `docs/feature-contracts/round-and-advance.md`.
+The service is across a network, so every `Replica` call can fail and returns the error, and failures never panic. Watched marks and leaves (the record of where playback left each episode, `core/src/leaves.rs`) are the things allowed to wait locally: each goes through a small pending list (`core/src/pending.rs`) on its way to the database, so playback continues through a NAS outage and they land when it returns. Applying a mark or a leave twice changes nothing, which makes that safe across computers. Two clients that drift reconcile on return, and it need not be perfect. Everything else fails explicitly while the database is unreachable. See "Database outages" in `docs/feature-contracts/round-and-advance.md`.
 
 Library import is in-app. Folder scanning derives backslash-joined `relative_path` values so the ordering hash remains stable.
 

@@ -30,7 +30,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: shows
-          image: IMAGE
+          image: forgejo.romaine.life/shows-images/shows:v0.1.0@sha256:46dd3c4b0ab5df7a091bb1e9c1e66f2f84d93ee5ada8544a5050004299c404dc
           env:
             - name: SHOWS_DB
               value: /data/shows.db

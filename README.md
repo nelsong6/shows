@@ -4,22 +4,25 @@
 > control protocol it serves, which ordos's shows-remote speaks, is a library of ordos,
 > [ordos/shows-control](https://forgejo.romaine.life/ix/shows-control), pinned here by tag.
 
-A Windows TV-show player that selects one episode from each active show, orders the round deterministically, advances watched episodes, and repeats.
+A TV-show player for the house's PCs that selects one episode from each active show, orders the round deterministically, advances watched episodes, and repeats.
 
 ## Architecture
 
-The desktop app is the complete runtime. Every computer opens the same SQLite database on the NAS (by default `S:\shows.db`), so a committed write is immediately authoritative. There is no local database replica or background sync policy: if two apps edit the same value, the transaction that commits last wins.
+One service on the home cluster holds the library and says which device leads. Everything that plays is a client of it; no device opens the database, and none keeps a copy of the library.
 
 ```text
-Windows computers
-  └─ shows-desktop.exe (Rust + libmpv + WebView2/React)
-       ├─ reads media from the NAS
-       └─ opens S:\shows.db directly
+home cluster:  shows-server   the one shows.db, and who leads   https://shows.home.romaine.life
+                 ├─ upstairspc, nelsonpc, nelsonlaptop, treadmill   shows-desktop (Rust, libmpv, a React overlay)
+                 └─ phone                                           nelsong6/shows-phone
+the NAS:       the videos, which each device copies ahead of itself
 ```
 
-SQLite serializes writers, and the app waits up to 15 seconds for a concurrent writer. A shared database revision lets an open app notice commits made by another computer and refresh its UI. A round already being played remains stable; external edits take effect on the next database read or round boundary.
+- **One leader at a time.** A device that opens goes to the leader's episode and spot. If that one is still playing, the new one is asked "Playing on nelsonpc. Take over here?" and changes nothing until answered. The one taken over from pauses and says so.
+- **The service tells every device at once** when the lead, the place or the library changes.
+- **A lost connection doesn't stop what plays.** When it returns the player carries on if nobody else took the lead; if someone did, it writes nothing and asks.
+- **Offline is chosen:** a button and a confirmation. "Check home" brings back what was watched, or asks when home has moved on.
 
-The historical Go/Cosmos service remains in the repository while the infrastructure is retired, but it is not part of the desktop runtime.
+The contract is [one leader](./docs/feature-contracts/one-leader.md). `server/` is the service, `k8s/` its manifests (synced by nelsong6/home-cluster's Argo CD), and `release/image.sh` makes and pins its image. nelsong6/nas-backup copies the library every night.
 
 ## Desktop distribution
 

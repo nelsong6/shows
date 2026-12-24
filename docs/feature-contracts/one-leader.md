@@ -1,0 +1,58 @@
+# Feature Contract: One Leader
+
+Shows plays in one place at a time. The Shows service (`server/`) holds the one library and
+says which device leads. Decided with Nelson, 2026-12-24 (SHOWS-45): "the idea for this app is
+one leader at a time. there is no goal to play shows from two devices."
+
+Code: `core/src/leader.rs` (the rules, pure), `server/src/lib.rs` (the service),
+`core/src/home.rs` (a device's side), `core/src/away.rs` (offline), `runner.rs` (the player).
+Tests: beside each, and `server/tests/players.rs`, which runs whole players against a service.
+
+## The lead
+
+- **L1. The service alone holds `shows.db`.** Devices read and write it by calls. None opens
+  the file, and none keeps a copy of the library.
+- **L2. A lead is a term.** The term goes up each time the lead changes hands. A write that
+  moves the place carries its term, and the service refuses any but the current one. So however
+  fast the lead moves between devices, one that lost it can't write over the one that has it.
+- **L3. Opening goes to the leader.** A device opening reads the playlist, episode and spot from
+  the service and starts there. If nobody leads it takes the lead; if the leader is only paused
+  it opens at the leader's spot and pressing play takes the lead, with no question.
+- **L4. Two playing is a question, never a fight.** If the leader is playing, the first keeps
+  the lead, and the new one is asked "Playing on <device>. Take over here?". Until it is
+  answered nothing changes anywhere.
+- **L5. Taking over is a handover.** The device taken over from pauses, says who took over, and
+  hands in its exact spot, for which the new one waits up to 1.5 seconds (the service takes it
+  for 3). It doesn't follow by itself after that: pressing play there is L3 or L4 again.
+- **L6. A quiet leader can be replaced.** A leader not heard from for 15 seconds (asleep, frozen,
+  cut off) loses the lead to the next device that plays, without a question. Until one does, it
+  still leads.
+- **L7. The service tells everyone.** Each device holds one request open (`POST /now`), answered
+  the moment the leader, the place or the library changes.
+
+## A lost connection
+
+- **L8. Playing goes on.** Nothing stops and nothing asks. What is watched waits on the device
+  (O2, O8 in [round-and-advance.md](round-and-advance.md)).
+- **L9. Reconnecting is silent if nobody took the lead:** what waited lands and the lead goes on.
+- **L10. If someone did, nothing is written.** The device keeps its own doings and shows L14's
+  choices. A device closed meanwhile remembers this for its next start.
+
+## Offline
+
+- **L11. Offline is chosen.** Never by itself: a button (or "Play offline" in the palette, or
+  the offer when home can't be reached at start), then a confirmation. The device plays on from
+  the last thing the service said: the round, the spot and what comes next. Library edits, defer
+  and choosing another playlist need home and say so.
+- **L12. Coming home is chosen too.** "Check home" is the only way out of offline.
+- **L13. Home hasn't moved on:** what was watched is added, the place moves to this device's
+  spot, and it says so. "Moved on" is the service's `version`, which goes up with every change of
+  place, against the one this device left with.
+- **L14. Home has moved on:** nothing changes until one of these is chosen: add what was watched
+  and keep home's spot; add it and move home to this spot; or let the offline part go.
+
+## Signing in
+
+- **L15.** A device proves who it is with a token OpenBao signs for the service (audience
+  `shows`), whose `device` claim is the name others see. Each PC's Shows has an OpenBao device of
+  its own, `<pc>-shows`, that may ask for that token and nothing else.

@@ -2,7 +2,7 @@
 
 The independent [shows-remote client](https://forgejo.romaine.life/ix/shows-remote)
 control an already running desktop. The desktop remains the sole owner of
-playback, the authoritative NAS database, round transitions and GPU captures.
+playback, the Shows service's library, round transitions and GPU captures.
 Client UI, transport, packaging and installation belong to the remote repository.
 
 ## Protocol ownership

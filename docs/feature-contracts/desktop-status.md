@@ -54,7 +54,7 @@ Each `round[]` item contains:
 
 `database` identifies the state authority:
 
-- `path`: configured NAS SQLite path.
+- `path`: the Shows service's address.
 - `authoritative`: always `true`.
 - `revision`: monotonically increasing shared change counter; the last one read while the database is unreachable.
 - `reachable`: false while the database can't be reached. Watched marks wait locally and a new round holds until it returns; see "Database outages" in [round-and-advance.md](round-and-advance.md).
@@ -62,6 +62,10 @@ Each `round[]` item contains:
 - `pending_watches`: watched marks not yet applied to the database.
 - `pending_leaves`: leaves (where playback left an episode; "Leaves" in [round-and-advance.md](round-and-advance.md)) not yet applied to the database.
 - `inbox`: the phone's inbox ("Inbox" in [round-and-advance.md](round-and-advance.md)): its `path`, the complete files `waiting` after the last pass, `last_applied_at` (when this computer last applied one) and `last_error` (why the last pass stopped, or null), which the overlay shows as an alert while it stands.
+
+`lead` says how this device stands with the one leader ([one leader](one-leader.md)):
+`standing` (`away`, `leading`, `cut_off`, `following` or `offline`),
+`device` and `playing` (the leader's, when following), and `apart` (it holds something Check home would settle).
 
 `sync` and `startup_sync` are absent. A revision change is broadcast through the
 normal status stream so the frontend can refresh library reads after another

@@ -9,8 +9,7 @@ New-PSDrive -Name S -PSProvider FileSystem -Root "\\NelsonNAS\files" -Persist
 ```
 
 A mapping to a literal IP dies if the NAS's address ever moves: `net use`
-reports `S:` as `Unavailable`, and the app refuses to start because it cannot
-open `S:\shows.db`.
+reports `S:` as `Unavailable`, and no video can be copied.
 
 Show roots live under `S:\Jellyfin\Shows` (films under `S:\Jellyfin\Movies`),
 the folder Jellyfin reads.
@@ -34,11 +33,13 @@ one at its first logon, and every later release as it publishes. The at menu's
 Shows remote is a separate app with its own release, which at-update installs
 the same way. See [Shows Remote](shows-remote.md).
 
-## Database health check
+## Signing in to the service
 
-The app opens `S:\shows.db` directly. If the drive or database is unavailable,
-startup fails rather than reading or writing an independently authoritative
-local copy. `SHOWS_SHARED_DB` overrides the path for development and tests.
+The library is the Shows service's (`https://shows.home.romaine.life`), which lets in only
+devices OpenBao knows. `shows-desktop device-key` prints this PC's device name,
+`<pc>-shows`, and its public key, making the key the first time. Put them in
+nelsong6/openbao as `tofu/setup/devices/<pc>-shows.{json,pem}` and apply them there
+(`pc/apply.sh device/<pc>-shows`). Until then the player says it can't reach home.
 
 ## File Cache Check
 
