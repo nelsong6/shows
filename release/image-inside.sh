@@ -24,7 +24,7 @@ umask 077
 bao=https://bao.home.romaine.life/v1 role=forgejo-shows-images
 login=$(jq -cR --arg r $role '{role: $r, jwt: .}' < /run/bao/token | curl -fsS --data @- "$bao/auth/kubernetes/login" | jq -r .auth.client_token)
 token=$(curl -fsS -H @<(printf 'X-Vault-Token: %s' "$login") "$bao/identity/oidc/token/$role" | jq -r .data.token)
-jq -n --arg a "$(printf 'shows-images:%s' "$token" | base64 -w0)" '{auths: {"forgejo.romaine.life": {auth: $a}}}' > /w/auth.json
+printf 'shows-images:%s' "$token" | base64 -w0 | jq -R '{auths: {"forgejo.romaine.life": {auth: .}}}' > /w/auth.json
 # A version is one image for good.
 if skopeo inspect --authfile /w/auth.json --raw "docker://$image" > /dev/null 2>&1; then
   echo "$image is there already: take the next version" >&2

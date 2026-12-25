@@ -10,13 +10,14 @@ commit=$(git rev-parse --verify "${1:?which commit}^{commit}") version=${2:?whic
 image=forgejo.romaine.life/shows-images/shows:$version
 work=$(mktemp -d)
 k() { ssh cluster "sudo -n k3s kubectl -n shows $*"; }
-trap 'rm -rf "$work"; k delete pod image --now --ignore-not-found > /dev/null' EXIT
+trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/src"
 git archive "$commit" Cargo.toml Cargo.lock core server desktop release | tar -x -C "$work/src"
 echo "$image" > "$work/image"
 (cd "$work/src" && cargo vendor --locked "$work/vendor" 2> /dev/null) | sed "s#$work/vendor#/w/vendor#" > "$work/config.toml"
-k apply -f - < release/image-pod.yaml > /dev/null
+k create -f - < release/image-pod.yaml > /dev/null # fails while somebody else makes one
+trap 'rm -rf "$work"; k delete pod image --now --ignore-not-found > /dev/null' EXIT
 k wait --for=condition=Ready pod/image --timeout=120s > /dev/null
 tar -C "$work" -czf "$work/in.tgz" src vendor image config.toml
 # Whole or not at all: the pod starts on /w/given.
