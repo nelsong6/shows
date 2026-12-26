@@ -20,8 +20,17 @@ k create -f - < release/image-pod.yaml > /dev/null # fails while somebody else m
 trap 'rm -rf "$work"; k delete pod image --now --ignore-not-found > /dev/null' EXIT
 k wait --for=condition=Ready pod/image --timeout=120s > /dev/null
 tar -C "$work" -czf "$work/in.tgz" src vendor image config.toml
-# Whole or not at all: the pod starts on /w/given.
-k exec -i image -- sh -c "'tar -C /w -xzf - && touch /w/given'" < "$work/in.tgz"
+# In pieces, since the cluster ends a long stream partway; each is there whole or sent again.
+split -b 8M "$work/in.tgz" "$work/piece."
+for piece in "$work"/piece.*; do
+  sum=$(sha256sum < "$piece") to=/w/${piece##*/}
+  for try in 1 2 3 4; do
+    k exec -i image -- sh -c "'cat > $to && sha256sum < $to'" < "$piece" 2> /dev/null | grep -qxF "$sum" && break
+    [ "$try" -lt 4 ] || { echo "the pod didn't get ${piece##*/}" >&2; exit 1; }
+  done
+done
+# The pod starts on /w/given.
+k exec image -- sh -c "'cat /w/piece.* | tar -C /w -xzf - && rm /w/piece.* && touch /w/given'"
 until ended=$(k exec image -- cat /w/ended 2> /dev/null); do sleep 5; done
 if [ "$ended" != 0 ]; then
   k exec image -- tail -n 40 /w/log >&2
