@@ -716,6 +716,9 @@ impl Replica {
         })
     }
 
+    /// The track choices an episode plays with. Each, subtitle and audio, is
+    /// its own or, until it has one, the latest made on any episode of its
+    /// show, so a choice carries on through the show (contract T1).
     pub fn playback_preferences(&self, episode_id: &str) -> DbResult<EpisodePlaybackPreferences> {
         if let Some(answer) = self.ask("playback_preferences", (episode_id,)) {
             return answer;
@@ -723,7 +726,20 @@ impl Replica {
         self.with_conn(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT subtitle_track, audio_track FROM episode_playback_preferences WHERE episode_id=?1",
+                    "SELECT COALESCE(own.subtitle_track, (
+                         SELECT p.subtitle_track FROM episodes sibling
+                         JOIN episode_playback_preferences p ON p.episode_id=sibling.id
+                         WHERE sibling.show_id=e.show_id AND p.subtitle_track IS NOT NULL
+                         ORDER BY p.updated_at DESC LIMIT 1
+                     )), COALESCE(own.audio_track, (
+                         SELECT p.audio_track FROM episodes sibling
+                         JOIN episode_playback_preferences p ON p.episode_id=sibling.id
+                         WHERE sibling.show_id=e.show_id AND p.audio_track IS NOT NULL
+                         ORDER BY p.updated_at DESC LIMIT 1
+                     ))
+                     FROM episodes e
+                     LEFT JOIN episode_playback_preferences own ON own.episode_id=e.id
+                     WHERE e.id=?1",
                     params![episode_id],
                     |r| {
                         Ok(EpisodePlaybackPreferences {
@@ -2034,9 +2050,29 @@ mod tests {
     }
 
     #[test]
-    fn episode_playback_preferences_are_local_to_episode() {
+    fn track_choices_carry_through_their_show_only() {
         let r = Replica::new(":memory:");
-        seed(&r);
+        let shows = [("s1", ["a", "b", "c"]), ("s2", ["x", "y", "z"])].map(|(id, eps)| Show {
+            id: id.into(),
+            playlist: "nelson".into(),
+            name: id.into(),
+            root_path: format!("D:\\{id}"),
+            episodes: eps
+                .iter()
+                .enumerate()
+                .map(|(i, e)| Episode {
+                    id: (*e).into(),
+                    relative_path: format!("{e}.mkv"),
+                    position: i as i64,
+                    watched_at: None,
+                    resume_pos: None,
+                })
+                .collect(),
+            removed_at: None,
+            date_added: None,
+            kept_when_finished: false,
+        });
+        r.seed_test_shows(&shows);
         r.set_subtitle_track("a", "no").unwrap();
         r.set_audio_track("a", "2").unwrap();
 
@@ -2045,8 +2081,29 @@ mod tests {
         assert_eq!(a.audio_track.as_deref(), Some("2"));
         assert_eq!(
             r.playback_preferences("b").unwrap(),
-            EpisodePlaybackPreferences::default()
+            EpisodePlaybackPreferences {
+                subtitle_track: Some("no".into()),
+                audio_track: Some("2".into()),
+            }
         );
+        assert_eq!(
+            r.playback_preferences("x").unwrap(),
+            EpisodePlaybackPreferences::default(),
+            "another show keeps its own default"
+        );
+
+        // The latest choice is the show's; an episode's own still wins there.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        r.set_subtitle_track("b", "3").unwrap();
+        let sub = |ep: &str| r.playback_preferences(ep).unwrap().subtitle_track;
+        assert_eq!(sub("c").as_deref(), Some("3"));
+        assert_eq!(sub("a").as_deref(), Some("no"));
+        let audio = |ep: &str| r.playback_preferences(ep).unwrap().audio_track;
+        assert_eq!(audio("c").as_deref(), Some("2"), "b chose only subtitles");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        r.set_audio_track("b", "1").unwrap();
+        assert_eq!(audio("c").as_deref(), Some("1"));
+        assert_eq!(audio("a").as_deref(), Some("2"));
     }
 
     #[test]

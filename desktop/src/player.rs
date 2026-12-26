@@ -481,6 +481,11 @@ impl Player {
         out
     }
 
+    fn has_track(&self, kind: &str, id: &str) -> bool {
+        id.parse::<i64>()
+            .is_ok_and(|id| self.tracks(kind).iter().any(|t| t["id"] == id))
+    }
+
     /// Snapshot of current playback for the overlay's scrub bar + track menus.
     pub fn playback_state(&self) -> Value {
         json!({
@@ -578,6 +583,12 @@ impl PlayerOps for Player {
     }
     fn set_audio(&self, aid: &str) {
         Player::set_audio(self, aid);
+    }
+    fn has_sub(&self, sid: &str) -> bool {
+        self.has_track("sub", sid)
+    }
+    fn has_audio(&self, aid: &str) -> bool {
+        self.has_track("audio", aid)
     }
     fn set_playlist_pos(&self, idx: usize) {
         self.handle.set_property("playlist-pos", &idx.to_string());

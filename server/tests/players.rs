@@ -66,6 +66,12 @@ impl PlayerOps for Screen {
     fn previous(&self) {}
     fn set_sub(&self, _: &str) {}
     fn set_audio(&self, _: &str) {}
+    fn has_sub(&self, _: &str) -> bool {
+        true
+    }
+    fn has_audio(&self, _: &str) -> bool {
+        true
+    }
     fn set_playlist_pos(&self, _: usize) {}
     fn release_load(&self, _: u64) {}
 }

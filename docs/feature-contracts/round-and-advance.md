@@ -68,6 +68,10 @@ The skip marks the episode **watched** (a `watch_history` row is written; the sh
 
 A skip keeps the episode's spot: the playback position it was pressed at becomes the episode's `resume_pos`, so going back to it (previous, or Play Show on its show) carries on from there rather than from the start (P2). The spot travels in the watched mark itself (`PendingWatch.resume_pos`), so it lands with the mark, in the same transaction, during an outage too (O2). A skip in the first second records no spot, and the episode replays from the start.
 
+## Track choices
+
+- **T1. Track choices belong to the show.** Choosing a subtitle or audio track, or turning subtitles off, is saved with the episode playing. An episode with no choice of its own loads with the latest one made on any episode of its show, on any computer; an episode with its own keeps it. Subtitles and audio are decided separately. Other shows are unaffected. The choice is the file's track number, or `no`; a file without that track plays its default.
+
 ## Failure modes
 
 The NAS SQLite database is authoritative and is opened directly by every app.

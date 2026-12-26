@@ -146,6 +146,10 @@ pub trait PlayerOps: Send + Sync {
     fn seek_absolute(&self, seconds: f64);
     fn set_sub(&self, sid: &str);
     fn set_audio(&self, aid: &str);
+    /// Whether the loaded file has the subtitle track `sid`.
+    fn has_sub(&self, sid: &str) -> bool;
+    /// Whether the loaded file has the audio track `aid`.
+    fn has_audio(&self, aid: &str) -> bool;
     fn set_playlist_pos(&self, idx: usize);
     /// Let the held load numbered `load` go ahead (see [`Runner::on_load`]).
     /// One no longer held is ignored.
@@ -1667,7 +1671,7 @@ impl Runner {
     }
 
     /// The queued file at `pos` opened — mark it now-playing, note reachable
-    /// media, restore its saved resume position and per-episode track choices.
+    /// media, restore its saved resume position and track choices (contract T1).
     /// Without the database the file still plays, from the start with default
     /// tracks.
     ///
@@ -1715,10 +1719,16 @@ impl Runner {
             .replica
             .playback_preferences(&cur.episode_id)
             .unwrap_or_default();
-        if let Some(sid) = prefs.subtitle_track.as_deref() {
+        // Asking mpv for a track the file lacks turns that kind off, so a
+        // choice the file can't satisfy leaves its default playing.
+        if let Some(sid) = prefs.subtitle_track.as_deref()
+            && (sid == "no" || self.player.has_sub(sid))
+        {
             self.player.set_sub(sid);
         }
-        if let Some(aid) = prefs.audio_track.as_deref() {
+        if let Some(aid) = prefs.audio_track.as_deref()
+            && (aid == "no" || self.player.has_audio(aid))
+        {
             self.player.set_audio(aid);
         }
         let resume = self.replica.resume_pos(&cur.episode_id);
@@ -2380,6 +2390,8 @@ mod tests {
         seeked: Mutex<Option<f64>>,
         sub: Mutex<Option<String>>,
         audio: Mutex<Option<String>>,
+        /// How many tracks of each kind the file has; any number until set.
+        track_count: Mutex<Option<usize>>,
         playlist_pos: Mutex<Option<usize>>,
         /// The start entry of the last round loaded.
         started_at: Mutex<Option<usize>>,
@@ -2388,6 +2400,10 @@ mod tests {
     impl FakePlayer {
         fn set_on_wait(&self, f: Box<dyn Fn() + Send + Sync>) {
             *self.on_wait.lock().unwrap() = Some(f);
+        }
+        fn has_track(&self, id: &str) -> bool {
+            let count = *self.track_count.lock().unwrap();
+            count.is_none_or(|n| id.parse::<usize>().is_ok_and(|id| id <= n))
         }
     }
     impl PlayerOps for FakePlayer {
@@ -2422,6 +2438,12 @@ mod tests {
         }
         fn set_audio(&self, aid: &str) {
             *self.audio.lock().unwrap() = Some(aid.to_string());
+        }
+        fn has_sub(&self, sid: &str) -> bool {
+            self.has_track(sid)
+        }
+        fn has_audio(&self, aid: &str) -> bool {
+            self.has_track(aid)
         }
         fn release_load(&self, _hook: u64) {}
         fn set_playlist_pos(&self, idx: usize) {
@@ -3762,6 +3784,62 @@ mod tests {
 
         assert_eq!(*p.sub.lock().unwrap(), Some("3".into()));
         assert_eq!(*p.audio.lock().unwrap(), Some("1".into()));
+    }
+
+    #[test]
+    fn track_choices_carry_into_the_shows_next_episode() {
+        let r = replica(&[show("s1", "nelson", &["a", "b"])]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        run.on_file_loaded(0);
+        assert_eq!(run.current().unwrap().episode_id, "a");
+        run.set_current_subtitle_track("2");
+        run.set_current_audio_track("3");
+        run.on_natural_end();
+
+        // The player opens the next round's file with its own defaults.
+        *p.sub.lock().unwrap() = None;
+        *p.audio.lock().unwrap() = None;
+        set_round(&run);
+        run.on_file_loaded(0);
+
+        assert_eq!(run.current().unwrap().episode_id, "b");
+        assert_eq!(p.sub.lock().unwrap().as_deref(), Some("2"));
+        assert_eq!(p.audio.lock().unwrap().as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn a_choice_the_file_has_no_track_for_leaves_its_default() {
+        // A show's files can differ: English is track 2 of 2 in some and the
+        // only track in others.
+        let r = replica(&[show("s1", "nelson", &["a", "b"])]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        r.set_audio_track("b", "2").unwrap();
+        r.set_subtitle_track("b", "4").unwrap();
+        *p.track_count.lock().unwrap() = Some(1);
+        run.on_file_loaded(0);
+        assert_eq!(*p.audio.lock().unwrap(), None);
+        assert_eq!(*p.sub.lock().unwrap(), None);
+
+        // Subtitles off needs no track.
+        r.set_subtitle_track("b", "no").unwrap();
+        run.on_file_loaded(0);
+        assert_eq!(p.sub.lock().unwrap().as_deref(), Some("no"));
     }
 
     // ── round-end detection (playlist-pos -> -1) ───────────────────────
