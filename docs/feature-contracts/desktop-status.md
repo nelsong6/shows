@@ -38,7 +38,8 @@ Each `round[]` item contains:
 - `episode_id`
 - `playlist`
 - `order_value`
-- `absolute_path`: local playback path under the watching cache.
+- `absolute_path`: the episode's path under the watching cache, its name also
+  while it plays from the NAS (C11 in [round-and-advance.md](round-and-advance.md)).
 
 ## Playback
 
@@ -103,8 +104,10 @@ here.
   `copied_bytes`, `total_bytes`, and `bytes_per_sec` (0 until it can be
   measured). Sent about four times a second while it runs.
 - `waiting`: `null`, or the episode whose load is held until its file is
-  copied: `episode_id`, `show_name`, and `problem`, why its last copy failed
-  (it is tried again every 10 seconds) or `null`.
+  copied, the NAS being too slow to play from or away: `episode_id`,
+  `show_name`, and `problem`, why the NAS can't be read or the last copy failed
+  (it is tried again every 10 seconds) or `null`. An episode that plays from the
+  NAS never waits.
 
 The overlay shows `waiting` over the video with the copy's size, speed and time
 left, and each queued episode as copying (with its percentage) or still only on

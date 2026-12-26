@@ -10,6 +10,7 @@
 pub mod away;
 pub mod calls;
 pub mod copier;
+pub mod direct;
 pub mod engine;
 pub mod home;
 pub mod inbox;

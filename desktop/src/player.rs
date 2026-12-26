@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use shows_core::direct::{Direct, DirectFile};
 use shows_core::runner::{PlayerOps, PlayerShutdown, RoundEndTracker, StopFlag};
 
 use crate::mpv::{
@@ -34,6 +35,14 @@ type TimeCb = Box<dyn Fn(Option<f64>) + Send + Sync>;
 type LoadCb = Box<dyn Fn(usize, String, u64) -> bool + Send + Sync>;
 /// The number of a held load the player dropped.
 type DroppedCb = Box<dyn Fn(u64) + Send + Sync>;
+/// How reading ahead stands: seconds read, all there is to read, starving.
+type BufferCb = Box<dyn Fn(f64, bool, bool) + Send + Sync>;
+
+/// mpv's name for a file read through [`DirectFile`], then `://`, the load's
+/// number and the file's name.
+const DIRECT_PROTOCOL: &str = "shows-nas";
+/// What tells how reading ahead stands, beside `paused-for-cache`.
+const BUFFER_PROPERTIES: &[&str] = &["demuxer-cache-duration", "demuxer-cache-idle"];
 
 /// After ytdl_hook's on_load (priority 10), so a redirected URL is what is
 /// held; there is none today.
@@ -75,6 +84,10 @@ pub struct Player {
     on_pos: Mutex<Option<PosCb>>,
     on_load: Mutex<Option<LoadCb>>,
     on_load_dropped: Mutex<Option<DroppedCb>>,
+    on_buffer: Mutex<Option<BufferCb>>,
+    /// The file last let go to play from the NAS, by its [`DIRECT_PROTOCOL`]
+    /// address.
+    direct: Arc<Mutex<Option<(String, Direct)>>>,
     /// The load mpv's on_load hook is holding, if any: exactly one
     /// `hook_continue` is owed for it. Its lock is held across a load's whole
     /// hand-over (the check that mpv still wants it, then `on_load`) and
@@ -115,19 +128,35 @@ impl Player {
             on_pos: Mutex::new(None),
             on_load: Mutex::new(None),
             on_load_dropped: Mutex::new(None),
+            on_buffer: Mutex::new(None),
+            direct: Arc::default(),
             held_load: Mutex::new(None),
             loads: std::sync::atomic::AtomicU64::new(0),
         });
-        // Every file's load waits on on_load until its file is in the
-        // watching cache (see `set_on_load`).
+        let direct = player.direct.clone();
+        let open = move |address: &str| {
+            let of = direct.lock().unwrap().clone();
+            let (_, direct) = of.filter(|(known, _)| known == address)?;
+            DirectFile::open(direct)
+                .inspect_err(|e| log::error!("no thread to read the NAS with: {e}"))
+                .ok()
+        };
+        if let Err(e) = player.handle.add_protocol(DIRECT_PROTOCOL, Box::new(open)) {
+            log::error!("nothing will play from the NAS: {e}");
+        }
+        // Every file's load waits on on_load until it is settled where to
+        // open it from (see `set_on_load`).
         if let Err(e) = player.handle.hook_add(0, "on_load", ON_LOAD_PRIORITY) {
-            log::error!("loads will not wait for their copies: {e}");
+            log::error!("loads will only open what is copied: {e}");
         }
         // Report which queued entry is playing so the runner routes skip/defer to
         // it and the overlay shows now-playing.
         player.handle.observe_property_string(1, "playlist-pos");
         for (i, name) in PLAYBACK_OBSERVED_PROPERTIES.iter().enumerate() {
             player.handle.observe_property_string(10 + i as u64, name);
+        }
+        for (i, name) in BUFFER_PROPERTIES.iter().enumerate() {
+            player.handle.observe_property_string(50 + i as u64, name);
         }
         let pump = player.clone();
         std::thread::Builder::new()
@@ -172,13 +201,58 @@ impl Player {
         *self.on_load_dropped.lock().unwrap() = Some(f);
     }
 
-    /// Let the held load numbered `load` go ahead; one already let go, or
-    /// replaced by a newer load, is ignored.
-    pub fn release_load(&self, load: u64) {
+    /// Called as reading ahead of playback changes, while a file is open.
+    pub fn set_on_buffer(&self, f: BufferCb) {
+        *self.on_buffer.lock().unwrap() = Some(f);
+    }
+
+    fn notify_buffer(&self) {
+        let cb = self.on_buffer.lock().unwrap();
+        let Some(cb) = cb.as_ref() else { return };
+        let ahead = self.prop_f64("demuxer-cache-duration");
+        let full = self.handle.get_property("demuxer-cache-idle");
+        // Neither is there while a file is still opening.
+        if ahead.is_none() && full.is_none() {
+            return;
+        }
+        let starving = self.handle.get_property("paused-for-cache").as_deref() == Some("yes");
+        cb(
+            ahead.unwrap_or(0.0),
+            full.as_deref() == Some("yes"),
+            starving,
+        );
+    }
+
+    /// Have the load being held read `direct` instead of its own file. mpv
+    /// goes on calling it by its own path; only what it opens changes. Reading
+    /// ahead is asked for, since mpv does it by itself only for files it knows
+    /// to be remote.
+    fn open_directly(&self, load: u64, direct: Direct) {
+        let name = direct.source.file_name().unwrap_or_default();
+        let address = format!("{DIRECT_PROTOCOL}://{load}/{}", name.to_string_lossy());
+        *self.direct.lock().unwrap() = Some((address.clone(), direct));
+        let set = self
+            .handle
+            .set_property_checked("file-local-options/cache", "yes")
+            .and_then(|()| {
+                self.handle
+                    .set_property_checked("stream-open-filename", &address)
+            });
+        if let Err(e) = set {
+            log::error!("load {load} can't play from the NAS: {e}");
+        }
+    }
+
+    /// Let the held load numbered `load` go ahead, from the NAS when `direct`
+    /// says so; one already let go, or replaced by a newer load, is ignored.
+    pub fn release_load(&self, load: u64, direct: Option<Direct>) {
         let mut held = self.held_load.lock().unwrap();
         if let Some(h) = *held
             && h.load == load
         {
+            if let Some(direct) = direct {
+                self.open_directly(load, direct);
+            }
             *held = None;
             self.handle.hook_continue(h.hook);
         }
@@ -239,7 +313,7 @@ impl Player {
             }
         };
         if open_now {
-            self.release_load(load);
+            self.release_load(load, None);
         }
     }
 
@@ -360,6 +434,9 @@ impl Player {
                         {
                             self.shared.lock().unwrap().last_time_pos = Some(t);
                         }
+                    }
+                    if name == "paused-for-cache" || BUFFER_PROPERTIES.contains(&name) {
+                        self.notify_buffer();
                     }
                     if PLAYBACK_OBSERVED_PROPERTIES.contains(&name) {
                         self.notify_playback_change();
@@ -594,8 +671,12 @@ impl PlayerOps for Player {
         self.handle.set_property("playlist-pos", &idx.to_string());
         self.release_if_moved();
     }
-    fn release_load(&self, load: u64) {
-        Player::release_load(self, load);
+    fn release_load(&self, load: u64, direct: Option<Direct>) {
+        Player::release_load(self, load, direct);
+    }
+    fn reload_current(&self) {
+        self.handle.command(&["playlist-play-index", "current"]);
+        self.release_if_moved();
     }
     fn wait_for_round_end(&self, stop: &StopFlag) -> Result<(), PlayerShutdown> {
         let mut s = self.shared.lock().unwrap();
@@ -695,7 +776,7 @@ mod tests {
             "no other entry is loaded"
         );
 
-        player.release_load(first);
+        player.release_load(first, None);
         assert_eq!(w.opened.recv_timeout(WAIT), Ok(2));
         let next = [tone(300), tone(350)];
         let paths: Vec<&str> = next.iter().map(String::as_str).collect();
@@ -778,9 +859,9 @@ mod tests {
         assert!(opened.recv_timeout(HELD).is_err());
 
         // A stale release changes nothing; the held one's opens the file.
-        player.release_load(first);
+        player.release_load(first, None);
         assert!(opened.recv_timeout(HELD).is_err());
-        player.release_load(second);
+        player.release_load(second, None);
         assert_eq!(opened.recv_timeout(wait), Ok(1));
     }
 
@@ -796,14 +877,14 @@ mod tests {
         PlayerOps::previous(&*player);
         assert!(w.opened.recv_timeout(HELD).is_err());
         assert!(w.dropped.try_recv().is_err(), "nothing was dropped");
-        player.release_load(load);
+        player.release_load(load, None);
         assert_eq!(w.opened.recv_timeout(WAIT), Ok(0));
     }
 
-    /// A second of silence as a WAV file.
-    fn wav(path: &std::path::Path) {
+    /// `seconds` of silence as a WAV file.
+    fn wav(path: &std::path::Path, seconds: u32) {
         let rate: u32 = 8000;
-        let data = vec![0u8; rate as usize];
+        let data = vec![0u8; (rate * seconds) as usize];
         let mut b = Vec::new();
         b.extend_from_slice(b"RIFF");
         b.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
@@ -822,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn the_copier_copies_each_held_file_before_mpv_opens_it() {
+    fn uncached_episodes_play_from_the_nas_while_they_are_copied() {
         use shows_core::copier::{Copier, CopyItem, Plan};
 
         let dir = tempfile::tempdir().unwrap();
@@ -831,7 +912,7 @@ mod tests {
         let round: Vec<CopyItem> = (0..2)
             .map(|i| {
                 let source = nas.join(format!("e{i}.wav"));
-                wav(&source);
+                wav(&source, 1);
                 CopyItem {
                     episode_id: format!("e{i}"),
                     show_name: "Show".into(),
@@ -847,13 +928,17 @@ mod tests {
 
         let player = headless();
         let releaser = player.clone();
-        let copier = Copier::new(Box::new(move |load| releaser.release_load(load)));
+        let copier = Copier::new(Box::new(move |load, direct| {
+            releaser.release_load(load, direct)
+        }));
         let holder = copier.clone();
         player.set_on_load(Box::new(move |pos, path, load| {
             holder.hold(pos, &path, load)
         }));
         let dropper = copier.clone();
         player.set_on_load_dropped(Box::new(move |load| dropper.abandon(load)));
+        let ahead = copier.clone();
+        player.set_on_buffer(Box::new(move |a, f, s| ahead.buffered(a, f, s)));
         let (opened_tx, opened) = mpsc::channel();
         let opened_tx = Mutex::new(opened_tx);
         player.set_on_file_loaded(Box::new(move |pos| {
@@ -867,11 +952,222 @@ mod tests {
         copier.spawn();
 
         player.load_round(&[locals[0].as_str(), locals[1].as_str()], 0);
-        // Each file opens only once copied, the second after the first plays out.
-        assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(0));
-        assert!(std::path::Path::new(&locals[0]).exists());
-        assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(1));
-        assert!(std::path::Path::new(&locals[1]).exists());
+        // Both open and play out, and mpv keeps calling each by its path here.
+        for (i, local) in locals.iter().enumerate() {
+            assert_eq!(opened.recv_timeout(WAIT), Ok(i));
+            assert_eq!(player.handle.get_property("path").as_ref(), Some(local));
+        }
+        let deadline = std::time::Instant::now() + WAIT;
+        while !std::path::Path::new(&locals[1]).exists() {
+            assert!(std::time::Instant::now() < deadline, "never copied");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         copier.stop();
+    }
+
+    /// An episode playing from a NAS that went away after its first half,
+    /// standing still for want of the rest, and the entry after it.
+    struct Lost {
+        _dir: tempfile::TempDir,
+        player: Arc<Player>,
+        direct: Direct,
+        bytes: Vec<u8>,
+        loads: mpsc::Receiver<(usize, String, u64)>,
+        opened: mpsc::Receiver<usize>,
+        ended: mpsc::Receiver<()>,
+    }
+
+    fn lose_the_nas() -> Lost {
+        let dir = tempfile::tempdir().unwrap();
+        let direct = Direct {
+            source: dir.path().join("nas.wav"),
+            local: dir.path().join("e0.wav"),
+            size: 0,
+        };
+        // Longer than mpv reads to tell what it is, and played fast.
+        wav(&direct.source, 120);
+        let bytes = std::fs::read(&direct.source).unwrap();
+        let direct = Direct {
+            size: bytes.len() as u64,
+            ..direct
+        };
+        std::fs::write(&direct.source, &bytes[..bytes.len() / 2]).unwrap();
+
+        let player = headless();
+        player.handle.set_property_checked("speed", "50").unwrap();
+        let Watch { loads, opened, .. } = watch(&player);
+        let (ended_tx, ended) = mpsc::channel();
+        let ended_tx = Mutex::new(ended_tx);
+        player.set_on_natural_end(Box::new(move || {
+            let _ = ended_tx.lock().unwrap().send(());
+        }));
+        let (starving_tx, starving) = mpsc::channel();
+        let starving_tx = Mutex::new(starving_tx);
+        player.set_on_buffer(Box::new(move |_, _, starving| {
+            if starving {
+                let _ = starving_tx.lock().unwrap().send(());
+            }
+        }));
+        let next = tone(440);
+        let local = direct.local.to_string_lossy().into_owned();
+        player.load_round(&[local.as_str(), next.as_str()], 0);
+        let (_, path, load) = loads.recv_timeout(WAIT).unwrap();
+        assert_eq!(path, local);
+        player.release_load(load, Some(direct.clone()));
+        assert_eq!(opened.recv_timeout(WAIT), Ok(0));
+        starving.recv_timeout(WAIT).expect("it runs dry");
+        assert!(ended.try_recv().is_err(), "a lost NAS isn't the end");
+        Lost {
+            _dir: dir,
+            player,
+            direct,
+            bytes,
+            loads,
+            opened,
+            ended,
+        }
+    }
+
+    #[test]
+    fn an_episode_the_nas_drops_goes_on_when_it_is_back_and_ends_once() {
+        let lost = lose_the_nas();
+        assert!(
+            lost.ended.recv_timeout(HELD).is_err(),
+            "it stands still rather than ending, which would mark it watched"
+        );
+        std::fs::write(&lost.direct.source, &lost.bytes).unwrap();
+        assert_eq!(lost.ended.recv_timeout(WAIT), Ok(()));
+        let (pos, ..) = lost.loads.recv_timeout(WAIT).unwrap();
+        assert_eq!(pos, 1);
+    }
+
+    #[test]
+    fn an_episode_the_nas_drops_is_loaded_again_from_its_copy() {
+        let lost = lose_the_nas();
+        PlayerOps::reload_current(&*lost.player);
+        // mpv lets go of the read the NAS never answers.
+        let (pos, path, load) = lost.loads.recv_timeout(WAIT).expect("loaded again");
+        assert_eq!(
+            (pos, path),
+            (0, lost.direct.local.to_string_lossy().into_owned())
+        );
+        std::fs::write(&lost.direct.local, &lost.bytes).unwrap();
+        lost.player.release_load(load, None);
+        assert_eq!(lost.opened.recv_timeout(WAIT), Ok(0));
+        assert_eq!(lost.ended.recv_timeout(WAIT), Ok(()));
+        assert!(lost.ended.try_recv().is_err(), "it ended once");
+    }
+
+    #[test]
+    fn a_skip_leaves_an_episode_the_nas_dropped_at_once() {
+        let lost = lose_the_nas();
+        let skipped = std::time::Instant::now();
+        PlayerOps::skip(&*lost.player);
+        let (pos, ..) = lost.loads.recv_timeout(WAIT).unwrap();
+        assert_eq!(pos, 1);
+        assert!(skipped.elapsed() < Duration::from_secs(1));
+        assert!(lost.ended.try_recv().is_err(), "a skip isn't a natural end");
+    }
+
+    /// How long a jump to an episode takes to its first picture, and whether
+    /// it then plays without standing still while it and the ones after it are
+    /// copied. On real files: `SHOWS_BENCH_FILES`, a round of one path a line,
+    /// copied into a temporary cache in `SHOWS_BENCH_CACHE`; each is jumped to
+    /// in turn, or with `SHOWS_BENCH_PLAY` the first alone, played for that many
+    /// seconds from its middle. Decodes with the player's own libmpv and no
+    /// window.
+    #[test]
+    #[ignore = "measures real episodes on the NAS"]
+    fn measure_jump_to_first_picture() {
+        use shows_core::copier::{Copier, CopyItem, Plan};
+        use std::time::Instant;
+
+        let files = std::env::var("SHOWS_BENCH_FILES").expect("SHOWS_BENCH_FILES");
+        let base = std::env::var("SHOWS_BENCH_CACHE").expect("SHOWS_BENCH_CACHE");
+        let play = std::env::var("SHOWS_BENCH_PLAY").map(|s| s.parse::<u64>().unwrap());
+        let sources: Vec<_> = files.lines().filter(|l| !l.is_empty()).collect();
+        let jumps = if play.is_ok() { 1 } else { sources.len() };
+        for start in 0..jumps {
+            let dir = tempfile::tempdir_in(&base).unwrap();
+            let round: Vec<CopyItem> = sources
+                .iter()
+                .enumerate()
+                .map(|(i, source)| CopyItem {
+                    episode_id: format!("e{i}"),
+                    show_name: "Show".into(),
+                    local: dir.path().join(format!("e{i}.mkv")),
+                    source: source.into(),
+                })
+                .collect();
+            let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
+            let paths: Vec<_> = locals.iter().map(|p| p.to_string_lossy()).collect();
+            let paths: Vec<&str> = paths.iter().map(|p| p.as_ref()).collect();
+
+            let player = headless();
+            let releaser = player.clone();
+            let copier = Copier::new(Box::new(move |load, direct| {
+                releaser.release_load(load, direct)
+            }));
+            let holder = copier.clone();
+            player.set_on_load(Box::new(move |pos, path, load| {
+                holder.hold(pos, &path, load)
+            }));
+            let ahead = copier.clone();
+            let stops = Arc::new(Mutex::new((false, 0)));
+            let count = stops.clone();
+            player.set_on_buffer(Box::new(move |a, full, starving| {
+                ahead.buffered(a, full, starving);
+                let mut stops = count.lock().unwrap();
+                if starving && !stops.0 {
+                    stops.1 += 1;
+                }
+                stops.0 = starving;
+            }));
+            copier.set_round(Plan {
+                round,
+                pos: start,
+                ..Plan::default()
+            });
+            copier.spawn();
+            let jumped = Instant::now();
+            player.load_round(&paths, start);
+            // time-pos is set once the first frame is up.
+            while player.prop_f64("time-pos").is_none() || player.video_dimensions().is_none() {
+                assert!(jumped.elapsed() < Duration::from_secs(60), "no picture");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            println!(
+                "first picture after {:.3} s: {}",
+                jumped.elapsed().as_secs_f64(),
+                sources[start]
+            );
+            if let Ok(seconds) = play {
+                let middle = player.prop_f64("duration").unwrap() / 2.0;
+                player.seek_absolute(middle);
+                std::thread::sleep(Duration::from_secs(1));
+                let (from, began) = (player.prop_f64("time-pos").unwrap(), Instant::now());
+                std::thread::sleep(Duration::from_secs(seconds));
+                println!(
+                    "played {:.2} s in {:.2} s, stood still {} times, {} of {} copied",
+                    player.prop_f64("time-pos").unwrap() - from,
+                    began.elapsed().as_secs_f64(),
+                    stops.lock().unwrap().1,
+                    locals.iter().filter(|p| p.exists()).count(),
+                    locals.len()
+                );
+            }
+            copier.stop();
+            // Leaving with a video decoding crashes in the graphics driver, so
+            // mpv ends first: nothing may hold the player for that.
+            player.set_on_load(Box::new(|_, _, _| true));
+            player.set_on_buffer(Box::new(|_, _, _| {}));
+            drop(copier);
+            player.handle.command(&["quit"]);
+            let held = Arc::downgrade(&player);
+            drop(player);
+            while held.strong_count() > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 }

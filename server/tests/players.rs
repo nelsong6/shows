@@ -73,7 +73,8 @@ impl PlayerOps for Screen {
         true
     }
     fn set_playlist_pos(&self, _: usize) {}
-    fn release_load(&self, _: u64) {}
+    fn release_load(&self, _: u64, _: Option<shows_core::direct::Direct>) {}
+    fn reload_current(&self) {}
 }
 
 struct House {

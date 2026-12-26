@@ -16,7 +16,7 @@ The Rust desktop is the engine. Round selection, advance, defer, resume, library
 - No device keeps a copy of the library. What a player keeps is the last round, spot and what comes next (`core/src/away.rs`), which offline mode plays from once a person has confirmed it. The local write paths are the pending lists of watched marks and leaves described under "Shared database and concurrency", and the inbox the phone's marks come home through. The phone alone carries a read-only snapshot of the database, to work out its rounds away from home ("Trip" in `docs/feature-contracts/round-and-advance.md`).
 - One device leads at a time, and the service alone says which.
 - Database triggers increment a shared revision; running apps watch it so externally committed edits refresh their status consumers.
-- Playback reads media from the playlist's own folder in `D:\Downloads\Watching`: each episode's load waits only for its own file, and a background copier keeps the episode playing and the next four copied from the NAS, into the next round when this one is nearly done (`core/src/copier.rs`). Each playlist's files stay cached while another plays. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
+- Playback reads media from the playlist's own folder in `D:\Downloads\Watching`: an episode not there yet plays straight from the NAS (`core/src/direct.rs`), or waits for its own file when the link is too slow, and a background copier keeps the episode playing and the next four copied from the NAS, into the next round when this one is nearly done (`core/src/copier.rs`). Each playlist's files stay cached while another plays. `SHOWS_LOCAL_WATCHING_DIR` overrides that cache path.
 
 On Linux the share is `/mnt/files` (`SHOWS_NAS_ROOT` overrides it) and the cache `~/.cache/shows/Watching`. The database and the round order keep the `S:\` paths; only opening a file goes through `core/src/nas.rs`. SQLite there writes only with `desktop/src/linux/locks.rs`, which takes the share's locks as its Windows code does.
 
@@ -31,7 +31,9 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     ordering.rs       SHA-256 path ordering
     nas.rs            where the library's S:\ paths are on this computer
     scan.rs           folder scanning and episode discovery
-    copier.rs         copies the round's next episodes into the watching cache
+    copier.rs         copies the round's next episodes into the watching cache,
+                      and settles where each load opens from
+    direct.rs         reads an episode from the NAS and from its copy under way
     replica.rs        the library: SQLite schema, reads and transactions, or the service's
     calls.rs          the reads and transactions the service answers
     service.rs        the player's connection to the service

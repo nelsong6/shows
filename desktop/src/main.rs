@@ -479,6 +479,12 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     {
         let r = runner.clone();
+        player.set_on_buffer(Box::new(move |ahead, full, starving| {
+            r.on_buffer(ahead, full, starving)
+        }));
+    }
+    {
+        let r = runner.clone();
         player.set_on_file_error(Box::new(move |at| r.on_playback_error(at)));
     }
     {

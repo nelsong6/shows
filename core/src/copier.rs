@@ -1,9 +1,11 @@
 //! The watching cache's copier: keeps the loaded round's episodes copied from
 //! the NAS, a few ahead of playback, on its own thread.
 //!
-//! Playback never waits for a whole round. The player holds each episode's
-//! load until [`Copier::hold`] says its file is on disk, and the copier works
-//! in this order: the episode a load is waiting on, then the window (the
+//! Playback never waits for a whole round, nor for a copy when the NAS can be
+//! played from. The player holds each episode's load for the moment it takes
+//! to tell where to open it from ([`Copier::hold`]): its copy when that is
+//! whole, else the NAS ([`crate::direct`]), and only when the link is too slow
+//! for that does the load wait for the copy. The copier works in this order: the episode a load is waiting on, then the window (the
 //! episode playing and the [`WINDOW`] − 1 after it, in list order), then a
 //! check of every other entry, so the overlay can say which are already here.
 //!
@@ -28,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::direct::{Direct, link_rate, needed_rate};
 use crate::runner::{FileSyncProblem, FileSyncReport};
 
 /// Episodes kept copied: the one playing and the four after it.
@@ -36,6 +39,16 @@ pub const WINDOW: usize = 5;
 pub const RETRY_AFTER: Duration = Duration::from_secs(10);
 const REPORT_EVERY: Duration = Duration::from_millis(250);
 const CHUNK: usize = 4 << 20;
+/// How long a load waits for the NAS to answer before it counts as away.
+const NAS_ANSWERS_IN: Duration = Duration::from_secs(5);
+/// The same when a copy is here to play: its size is worth a check, not a wait.
+const NAS_CONFIRMS_IN: Duration = Duration::from_secs(1);
+/// While an episode plays from the NAS, copies go on only with this many
+/// seconds of it already read ahead.
+const FED: f64 = 10.0;
+/// How long, added up, playback from the NAS may stand still for want of data
+/// before the episode waits for its copy instead.
+const STARVED_FOR: Duration = Duration::from_secs(5);
 
 /// A round entry's file: where it is on the NAS and where playback reads it.
 #[derive(Debug, Clone)]
@@ -105,13 +118,44 @@ pub struct CacheReport {
     pub sync: FileSyncReport,
 }
 
-/// Let the player open the held load numbered by its argument.
-pub type Release = Box<dyn Fn(u64) + Send + Sync>;
+/// Let the player open the held load of this number: its own file, or the
+/// NAS's as [`Direct`] says.
+pub type Release = Box<dyn Fn(u64, Option<Direct>) + Send + Sync>;
+/// Playback from the NAS can't keep up: load the episode of this ID again,
+/// which then waits for its copy.
+pub type OnStarved = Box<dyn Fn(&str) + Send + Sync>;
+/// How fast a file of this size on the NAS can be read, in bytes a second.
+type Probe = Box<dyn Fn(&Path, u64) -> io::Result<f64> + Send + Sync>;
 pub type OnReport = Box<dyn Fn(&CacheReport) + Send + Sync>;
 
 struct Held {
     index: usize,
     hook: u64,
+    /// Where to open it from isn't settled yet; until it is, nothing copies.
+    /// Settled, a load still held waits for its copy.
+    judging: bool,
+}
+
+/// The episode playing from the NAS.
+struct Playing {
+    index: usize,
+    load: u64,
+    /// The player has enough read ahead that copying can't starve it.
+    fed: bool,
+    /// Since when the player has stood still for want of data, and for how
+    /// long it did before that.
+    starved_since: Option<Instant>,
+    starved: Duration,
+}
+
+/// Where a load is to be opened from.
+enum Verdict {
+    Local,
+    Direct(Direct),
+    /// The link is too slow: wait for the copy.
+    Copy,
+    Missing(String),
+    Failed(String),
 }
 
 struct State {
@@ -125,6 +169,10 @@ struct State {
     states: Vec<FileState>,
     pos: usize,
     held: Option<Held>,
+    direct: Option<Playing>,
+    /// The entry the NAS couldn't keep up with. It waits for its copy until
+    /// another entry is loaded.
+    too_slow: Option<usize>,
     copying: Option<CopyProgress>,
     /// Files this round copied.
     copied: usize,
@@ -141,6 +189,10 @@ pub struct Copier {
     /// Let the player load the file a hold was waiting for.
     release: Release,
     on_report: Mutex<Option<OnReport>>,
+    on_starved: Mutex<Option<OnStarved>>,
+    probe: Probe,
+    retry_after: Duration,
+    starved_for: Duration,
 }
 
 /// What a copy pass ended with.
@@ -168,6 +220,15 @@ enum CopyEnd {
 
 impl Copier {
     pub fn new(release: Release) -> Arc<Copier> {
+        Self::with(release, Box::new(link_rate), RETRY_AFTER, STARVED_FOR)
+    }
+
+    fn with(
+        release: Release,
+        probe: Probe,
+        retry_after: Duration,
+        starved_for: Duration,
+    ) -> Arc<Copier> {
         Arc::new(Copier {
             state: Mutex::new(State {
                 generation: 0,
@@ -176,6 +237,8 @@ impl Copier {
                 states: Vec::new(),
                 pos: 0,
                 held: None,
+                direct: None,
+                too_slow: None,
                 copying: None,
                 copied: 0,
                 stopped: false,
@@ -184,7 +247,15 @@ impl Copier {
             cv: Condvar::new(),
             release,
             on_report: Mutex::new(None),
+            on_starved: Mutex::new(None),
+            probe,
+            retry_after,
+            starved_for,
         })
+    }
+
+    pub fn set_on_starved(&self, f: OnStarved) {
+        *self.on_starved.lock().unwrap() = Some(f);
     }
 
     pub fn set_on_report(&self, f: OnReport) {
@@ -212,6 +283,8 @@ impl Copier {
             s.states = vec![FileState::Unknown; s.round.len()];
             s.pos = plan.pos;
             s.held = None;
+            s.direct = None;
+            s.too_slow = None;
             s.copied = 0;
         }
         self.cv.notify_all();
@@ -220,19 +293,23 @@ impl Copier {
 
     /// The player is about to load round entry `index`, the file at `path`,
     /// and holds the load numbered `load`. True when it may open now: the file
-    /// is whole on disk, isn't the round's, or is missing from the NAS (the
-    /// load then fails as it would have). Otherwise the copier lets it go
-    /// through [`Release`] once its file is copied, or forgets it on
-    /// [`Copier::abandon`].
+    /// is known whole on disk, isn't the round's, or is missing from the NAS
+    /// (the load then fails as it would have). Otherwise the load goes through
+    /// [`Release`] once it is settled where to open it from
+    /// ([`Copier::settle`]), or is forgotten on [`Copier::abandon`].
     ///
     /// The player calls this inside its hand-over of the load, which
     /// navigation waits on, so it only records the load and wakes the
-    /// copier's thread, which reports it. Playback has moved, so the window
-    /// has too (SHOWS-35).
-    pub fn hold(&self, index: usize, path: &str, load: u64) -> bool {
+    /// threads that work on it. Playback has moved, so the window has too
+    /// (SHOWS-35).
+    pub fn hold(self: &Arc<Self>, index: usize, path: &str, load: u64) -> bool {
         let (open_now, why) = {
             let mut s = self.state.lock().unwrap();
             s.held = None;
+            s.direct = None;
+            if s.too_slow != Some(index) {
+                s.too_slow = None;
+            }
             s.changed = true;
             match s.round.get(index) {
                 Some(item) if index < s.round_len && item.local == Path::new(path) => {
@@ -241,8 +318,16 @@ impl Copier {
                         FileState::Ready => (true, "on disk"),
                         FileState::Missing(_) => (true, "not on the NAS"),
                         _ => {
-                            s.held = Some(Held { index, hook: load });
-                            (false, "waiting for its copy")
+                            let settle = s.too_slow.is_none();
+                            s.held = Some(Held {
+                                index,
+                                hook: load,
+                                judging: settle,
+                            });
+                            match settle {
+                                true => (false, "not known to be on disk"),
+                                false => (false, "waiting for its copy"),
+                            }
                         }
                     }
                 }
@@ -251,7 +336,223 @@ impl Copier {
         };
         self.cv.notify_all();
         log::info!("load {load}: entry {index} {path}: {why}");
+        if !open_now {
+            let copier = self.clone();
+            std::thread::Builder::new()
+                .name("load-settler".into())
+                .spawn(move || copier.settle(load))
+                .expect("spawn load settler");
+        }
         open_now
+    }
+
+    /// Settle where the held load numbered `load` opens from, and see it
+    /// through: a NAS that is away is asked again until it answers, and
+    /// playback from it is watched for starving. Each load has its own thread
+    /// for this, since a share that has gone can hang whoever asks it.
+    fn settle(self: Arc<Self>, load: u64) {
+        if self.state.lock().unwrap().too_slow.is_some() {
+            // Settled already: it waits for its copy. Said from here, as the
+            // copier may be hanging on a NAS that has gone.
+            return self.report();
+        }
+        let mine = |s: &State| s.held.as_ref().is_some_and(|h| h.hook == load && h.judging);
+        loop {
+            let item = {
+                let s = self.state.lock().unwrap();
+                match &s.held {
+                    Some(h) if h.hook == load && h.judging => s.round[h.index].clone(),
+                    _ => return,
+                }
+            };
+            let verdict = self.judge(&item);
+            let mut s = self.state.lock().unwrap();
+            if !mine(&s) {
+                return;
+            }
+            let index = s.held.as_ref().map(|h| h.index).unwrap_or_default();
+            let open = match verdict {
+                Verdict::Local => {
+                    s.states[index] = FileState::Ready;
+                    log::info!("load {load}: plays the copy here");
+                    None
+                }
+                Verdict::Missing(reason) => {
+                    s.states[index] = FileState::Missing(reason);
+                    None
+                }
+                Verdict::Direct(direct) => {
+                    s.direct = Some(Playing {
+                        index,
+                        load,
+                        fed: false,
+                        // Opening it waits on the NAS as well.
+                        starved_since: Some(Instant::now()),
+                        starved: Duration::ZERO,
+                    });
+                    log::info!("load {load}: plays from the NAS: {:?}", direct.source);
+                    Some(direct)
+                }
+                Verdict::Copy => {
+                    if let Some(held) = s.held.as_mut() {
+                        held.judging = false;
+                    }
+                    drop(s);
+                    self.cv.notify_all();
+                    self.report();
+                    log::info!(
+                        "load {load}: waits for its copy, the NAS being too slow to play from"
+                    );
+                    return;
+                }
+                Verdict::Failed(reason) => {
+                    log::warn!("load {load}: {:?}: {reason}", item.source);
+                    s.states[index] = FileState::Failed {
+                        reason,
+                        at: Instant::now(),
+                    };
+                    drop(s);
+                    self.report();
+                    let s = self.state.lock().unwrap();
+                    drop(
+                        self.cv
+                            .wait_timeout_while(s, self.retry_after, |s| mine(s) && !s.stopped)
+                            .unwrap(),
+                    );
+                    continue;
+                }
+            };
+            s.held = None;
+            drop(s);
+            self.cv.notify_all();
+            let direct = open.is_some();
+            (self.release)(load, open);
+            self.report();
+            if direct {
+                self.watch(load);
+            }
+            return;
+        }
+    }
+
+    /// Where `item`'s file is best opened from now.
+    fn judge(self: &Arc<Self>, item: &CopyItem) -> Verdict {
+        let here = fs::metadata(&item.local)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|m| m.len());
+        let (answer, answers) = std::sync::mpsc::channel();
+        let (copier, source) = (self.clone(), item.source.clone());
+        std::thread::Builder::new()
+            .name("nas-look".into())
+            .spawn(move || {
+                let size = fs::metadata(&source).map(|m| m.len()).map_err(|e| {
+                    let gone = e.kind() == io::ErrorKind::NotFound && share_answers(&source);
+                    (e, gone)
+                });
+                let rate = size.as_ref().ok().copied();
+                let _ = answer.send(Look::Size(size));
+                if let Some(size) = rate {
+                    let _ = answer.send(Look::Rate((copier.probe)(&source, size)));
+                }
+            })
+            .expect("spawn NAS look");
+        let wait = match here {
+            Some(_) => NAS_CONFIRMS_IN,
+            None => NAS_ANSWERS_IN,
+        };
+        let cant_read = |e: &io::Error| {
+            Verdict::Failed(format!("This PC can't read it from the NAS: {}", plain(e)))
+        };
+        let silent = || Verdict::Failed("The NAS isn't answering".into());
+        let size = match answers.recv_timeout(wait) {
+            Ok(Look::Size(Ok(size))) if here != Some(size) => size,
+            // The NAS is away, or agrees: what was copied before plays.
+            _ if here.is_some() => return Verdict::Local,
+            Ok(Look::Size(Err((_, true)))) => return Verdict::Missing(NOT_THERE.into()),
+            Ok(Look::Size(Err((e, false)))) => return cant_read(&e),
+            _ => return silent(),
+        };
+        if size == 0 {
+            return Verdict::Copy;
+        }
+        match answers.recv_timeout(NAS_ANSWERS_IN) {
+            Ok(Look::Rate(Ok(rate))) => {
+                let needed = needed_rate(size);
+                log::info!(
+                    "the NAS gives {:.1} MB/s, {:.1} needed: {:?}",
+                    rate / 1e6,
+                    needed / 1e6,
+                    item.source
+                );
+                match rate >= needed {
+                    true => Verdict::Direct(Direct {
+                        source: item.source.clone(),
+                        local: item.local.clone(),
+                        size,
+                    }),
+                    false => Verdict::Copy,
+                }
+            }
+            Ok(Look::Rate(Err(e))) => cant_read(&e),
+            _ => silent(),
+        }
+    }
+
+    /// Watch the load numbered `load` play from the NAS until playback leaves
+    /// it. Starved too long, it is loaded again and waits for its copy.
+    fn watch(&self, load: u64) {
+        let playing = |s: &State| s.direct.as_ref().is_some_and(|d| d.load == load) && !s.stopped;
+        let mut s = self.state.lock().unwrap();
+        while playing(&s) {
+            let Some(d) = &s.direct else { return };
+            let starved = d.starved + d.starved_since.map_or(Duration::ZERO, |at| at.elapsed());
+            if starved < self.starved_for {
+                s = match d.starved_since {
+                    Some(_) => {
+                        self.cv
+                            .wait_timeout(s, self.starved_for - starved)
+                            .unwrap()
+                            .0
+                    }
+                    None => self.cv.wait(s).unwrap(),
+                };
+                continue;
+            }
+            let index = d.index;
+            let episode = s.round[index].episode_id.clone();
+            s.too_slow = Some(index);
+            s.direct = None;
+            drop(s);
+            log::warn!("load {load}: the NAS can't keep up; {episode} waits for its copy");
+            if let Some(cb) = self.on_starved.lock().unwrap().as_ref() {
+                cb(&episode);
+            }
+            return;
+        }
+    }
+
+    /// How the player's reading ahead stands: the seconds it has, whether it
+    /// has all it wants (or the rest of the file), and whether it stands still
+    /// for want of data.
+    pub fn buffered(&self, ahead: f64, full: bool, starving: bool) {
+        let mut s = self.state.lock().unwrap();
+        let Some(d) = s.direct.as_mut() else { return };
+        let fed = !starving && (full || ahead >= FED);
+        if d.fed == fed && d.starved_since.is_some() == starving {
+            return;
+        }
+        d.fed = fed;
+        match (starving, d.starved_since) {
+            (true, None) => d.starved_since = Some(Instant::now()),
+            (false, Some(at)) => {
+                d.starved += at.elapsed();
+                d.starved_since = None;
+            }
+            _ => {}
+        }
+        drop(s);
+        self.cv.notify_all();
     }
 
     /// The player dropped the held load numbered `load`: playback moved on
@@ -274,11 +575,12 @@ impl Copier {
         let held = {
             let mut s = self.state.lock().unwrap();
             s.stopped = true;
+            s.direct = None;
             s.held.take()
         };
         self.cv.notify_all();
         if let Some(held) = held {
-            (self.release)(held.hook);
+            (self.release)(held.hook, None);
         }
     }
 
@@ -298,11 +600,11 @@ impl Copier {
                         continue;
                     }
                     let now = Instant::now();
-                    if let Some((index, copy)) = next_task(&s, now) {
+                    if let Some((index, copy)) = next_task(&s, now, self.retry_after) {
                         s.states[index] = FileState::Copying;
                         break (s.generation, index, s.round[index].clone(), copy);
                     }
-                    s = match next_retry(&s, now) {
+                    s = match next_retry(&s, now, self.retry_after) {
                         Some(wait) => self.cv.wait_timeout(s, wait).unwrap().0,
                         None => self.cv.wait(s).unwrap(),
                     };
@@ -347,7 +649,7 @@ impl Copier {
                 }
             };
             if let Some(hook) = release {
-                (self.release)(hook);
+                (self.release)(hook, None);
             }
             self.report();
         }
@@ -368,7 +670,7 @@ impl Copier {
                     return Fetched::Ready { copied: false };
                 }
                 if e.kind() == io::ErrorKind::NotFound && share_answers(&item.source) {
-                    return Fetched::Missing("It isn't on the NAS".into());
+                    return Fetched::Missing(NOT_THERE.into());
                 }
                 return Fetched::Failed(format!(
                     "This PC can't read it from the NAS: {}",
@@ -428,19 +730,28 @@ impl Copier {
         }
         let mut src = File::open(&item.source)?;
         src.seek(SeekFrom::Start(done))?;
-        let started = Instant::now();
+        let mut started = Instant::now();
         let resumed_at = done;
         let mut last_report = Instant::now() - REPORT_EVERY;
         let mut buf = vec![0u8; CHUNK];
         loop {
             {
-                let s = self.state.lock().unwrap();
-                if s.stopped {
-                    return Ok(CopyEnd::Stopped);
+                let mut s = self.state.lock().unwrap();
+                let asked = Instant::now();
+                loop {
+                    if s.stopped {
+                        return Ok(CopyEnd::Stopped);
+                    }
+                    if let Err(why) = wanted(&s, generation, index) {
+                        return Ok(CopyEnd::Unwanted(why));
+                    }
+                    if !gives_way(&s) {
+                        break;
+                    }
+                    s = self.cv.wait(s).unwrap();
                 }
-                if let Err(why) = wanted(&s, generation, index) {
-                    return Ok(CopyEnd::Unwanted(why));
-                }
+                // Its speed is of the time it ran.
+                started += asked.elapsed();
             }
             if last_report.elapsed() >= REPORT_EVERY {
                 last_report = Instant::now();
@@ -489,14 +800,32 @@ impl Copier {
     }
 }
 
+const NOT_THERE: &str = "It isn't on the NAS";
+
+/// What a look at a file on the NAS finds, in this order. A file not found
+/// says whether the share answers without it.
+enum Look {
+    Size(Result<u64, (io::Error, bool)>),
+    Rate(io::Result<f64>),
+}
+
+/// Whether copying leaves the NAS to playback for now: a load is being
+/// settled, or an episode plays from the NAS with little read ahead.
+fn gives_way(s: &State) -> bool {
+    s.held.as_ref().is_some_and(|h| h.judging) || s.direct.as_ref().is_some_and(|d| !d.fed)
+}
+
 /// The next file to work on, and whether to copy it (or only check it): the
 /// held load's, then the window's, then a check of the rest of the round.
-fn next_task(s: &State, now: Instant) -> Option<(usize, bool)> {
+fn next_task(s: &State, now: Instant, retry_after: Duration) -> Option<(usize, bool)> {
     let wants_copy = |state: &FileState| match state {
         FileState::Unknown | FileState::Absent => true,
-        FileState::Failed { at, .. } => now >= *at + RETRY_AFTER,
+        FileState::Failed { at, .. } => now >= *at + retry_after,
         _ => false,
     };
+    if gives_way(s) {
+        return None;
+    }
     if let Some(held) = &s.held
         && wants_copy(&s.states[held.index])
     {
@@ -541,7 +870,10 @@ fn wanted(s: &State, generation: u64, index: usize) -> Result<(), &'static str> 
 }
 
 /// How long until a failed copy that is still wanted is due again.
-fn next_retry(s: &State, now: Instant) -> Option<Duration> {
+fn next_retry(s: &State, now: Instant, retry_after: Duration) -> Option<Duration> {
+    if gives_way(s) {
+        return None;
+    }
     let window = window(s);
     let held = s.held.as_ref().map(|h| h.index);
     s.states
@@ -550,7 +882,7 @@ fn next_retry(s: &State, now: Instant) -> Option<Duration> {
         .filter(|(i, _)| window.contains(i) || Some(*i) == held)
         .filter_map(|(_, state)| match state {
             FileState::Failed { at, .. } => {
-                Some((*at + RETRY_AFTER).saturating_duration_since(now))
+                Some((*at + retry_after).saturating_duration_since(now))
             }
             _ => None,
         })
@@ -600,7 +932,9 @@ fn build_report(s: &State) -> CacheReport {
             });
         }
     }
-    let waiting = s.held.as_ref().map(|held| {
+    // A load being settled opens in a moment, unless the NAS is away.
+    let waits = |h: &&Held| !h.judging || matches!(s.states[h.index], FileState::Failed { .. });
+    let waiting = s.held.as_ref().filter(waits).map(|held| {
         let item = &s.round[held.index];
         Waiting {
             episode_id: item.episode_id.clone(),
@@ -661,6 +995,8 @@ mod tests {
         cache: PathBuf,
         copier: Arc<Copier>,
         released: Arc<Mutex<Vec<u64>>>,
+        /// What each release said to play from the NAS, if it did.
+        direct: Arc<Mutex<Vec<Option<Direct>>>>,
         reports: Arc<AtomicU64>,
     }
 
@@ -674,14 +1010,30 @@ mod tests {
     }
 
     impl Rig {
+        /// A link too slow to play from: a load waits for its copy.
         fn new() -> Rig {
+            Rig::with_link(0.0)
+        }
+
+        /// A link that gives `rate` bytes a second.
+        fn with_link(rate: f64) -> Rig {
             let dir = tempfile::tempdir().unwrap();
             let nas = dir.path().join("nas");
             let cache = dir.path().join("cache");
             fs::create_dir_all(&nas).unwrap();
             let released = Arc::new(Mutex::new(Vec::new()));
             let sink = released.clone();
-            let copier = Copier::new(Box::new(move |hook| sink.lock().unwrap().push(hook)));
+            let direct = Arc::new(Mutex::new(Vec::new()));
+            let from = direct.clone();
+            let copier = Copier::with(
+                Box::new(move |load, direct| {
+                    from.lock().unwrap().push(direct);
+                    sink.lock().unwrap().push(load);
+                }),
+                Box::new(move |_, _| Ok(rate)),
+                Duration::from_millis(200),
+                Duration::from_millis(300),
+            );
             let reports = Arc::new(AtomicU64::new(0));
             let count = reports.clone();
             copier.set_on_report(Box::new(move |_| {
@@ -693,6 +1045,7 @@ mod tests {
                 cache,
                 copier,
                 released,
+                direct,
                 reports,
             }
         }
@@ -1024,7 +1377,7 @@ mod tests {
             source: PathBuf::new(),
             local: PathBuf::new(),
         };
-        let copier = Copier::new(Box::new(|_| {}));
+        let copier = Copier::new(Box::new(|_, _| {}));
         copier.set_round(Plan {
             round: (0..round).map(item).collect(),
             ahead: (round..round + ahead).map(item).collect(),
@@ -1091,5 +1444,175 @@ mod tests {
         rig.copier.stop();
         assert_eq!(rig.released(), vec![8]);
         assert!(rig.reports.load(Ordering::SeqCst) > 0);
+    }
+
+    /// A link as fast as the house's.
+    const FAST: f64 = 100e6;
+
+    #[test]
+    fn an_uncached_episode_opens_from_the_nas_and_is_copied_once_fed() {
+        let rig = Rig::with_link(FAST);
+        let round = rig.round(2, 1000);
+        let first = round[0].clone();
+        let waited = Arc::new(AtomicU64::new(0));
+        let count = waited.clone();
+        rig.copier.set_on_report(Box::new(move |report| {
+            if report.waiting.is_some() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        rig.copier.set_round(plan(round, 0));
+        rig.copier.spawn();
+        assert!(!rig.copier.hold(0, &first.local.to_string_lossy(), 1));
+
+        rig.wait_until("the release", || rig.released() == vec![1]);
+        assert_eq!(
+            rig.direct.lock().unwrap()[0],
+            Some(Direct {
+                source: first.source.clone(),
+                local: first.local.clone(),
+                size: 1000,
+            })
+        );
+        assert_eq!(waited.load(Ordering::SeqCst), 0, "nobody is told to wait");
+        // Little is read ahead yet, so the NAS is left to playback.
+        rig.copier.buffered(1.0, false, false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!first.local.exists());
+        rig.copier.buffered(FED, false, false);
+        rig.wait_until("the copy", || first.local.exists());
+        // Its next load is the copy's.
+        rig.wait_until("the copy to count", || {
+            matches!(rig.copier.state.lock().unwrap().states[0], FileState::Ready)
+        });
+        assert!(rig.copier.hold(0, &first.local.to_string_lossy(), 2));
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn a_cached_episode_not_checked_yet_opens_its_copy_with_or_without_the_nas() {
+        for away in [false, true] {
+            let rig = Rig::with_link(FAST);
+            let round = rig.round(1, 10);
+            let item = round[0].clone();
+            fs::create_dir_all(item.local.parent().unwrap()).unwrap();
+            fs::write(&item.local, vec![0u8; 10]).unwrap();
+            if away {
+                fs::remove_dir_all(&rig.nas).unwrap();
+            }
+            rig.copier.set_round(plan(round, 0));
+            // The copier isn't even running: a load never waits on what it does.
+            rig.copier.hold(0, &item.local.to_string_lossy(), 1);
+            rig.wait_until("the release", || rig.released() == vec![1]);
+            assert_eq!(rig.direct.lock().unwrap()[0], None, "NAS away: {away}");
+        }
+    }
+
+    #[test]
+    fn playback_the_nas_starves_waits_for_the_copy_until_another_episode_loads() {
+        let rig = Rig::with_link(FAST);
+        let round = rig.round(2, 1000);
+        let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
+        let (starved_tx, starved) = mpsc::channel();
+        let starved_tx = Mutex::new(starved_tx);
+        rig.copier.set_on_starved(Box::new(move |id| {
+            starved_tx.lock().unwrap().send(id.to_string()).unwrap();
+        }));
+        // The copier's thread isn't running yet, as if it hung on the NAS.
+        rig.copier.set_round(plan(round, 0));
+        rig.copier.hold(0, &locals[0].to_string_lossy(), 1);
+        rig.wait_until("the release", || rig.released() == vec![1]);
+        rig.copier.buffered(1.0, false, false);
+
+        // Short stops add up.
+        rig.copier.buffered(0.0, false, true);
+        std::thread::sleep(Duration::from_millis(200));
+        rig.copier.buffered(1.0, false, false);
+        assert!(starved.recv_timeout(Duration::from_millis(400)).is_err());
+        rig.copier.buffered(0.0, false, true);
+        assert_eq!(starved.recv_timeout(Duration::from_secs(5)).unwrap(), "e0");
+
+        // The player loads it again: this time it waits, though the link
+        // looks fast.
+        let (waiting_tx, waiting) = mpsc::channel();
+        let waiting_tx = Mutex::new(waiting_tx);
+        rig.copier.set_on_report(Box::new(move |report| {
+            if let Some(w) = &report.waiting {
+                let _ = waiting_tx.lock().unwrap().send(w.episode_id.clone());
+            }
+        }));
+        rig.copier.hold(0, &locals[0].to_string_lossy(), 2);
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(5)).unwrap(), "e0");
+        rig.copier.spawn();
+        rig.wait_until("the second release", || rig.released() == vec![1, 2]);
+        assert_eq!(rig.direct.lock().unwrap()[1], None);
+        assert!(locals[0].exists());
+        // The copy of e1 may be here by now; what counts is that it is judged anew.
+        rig.copier.hold(1, &locals[1].to_string_lossy(), 3);
+        assert_eq!(rig.copier.state.lock().unwrap().too_slow, None);
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn with_the_nas_away_a_load_says_why_and_plays_once_it_is_back() {
+        let rig = Rig::with_link(FAST);
+        let round = rig.round(1, 1000);
+        let item = round[0].clone();
+        let looked = Arc::new(AtomicU64::new(0));
+        let count = looked.clone();
+        let down = Copier::with(
+            Box::new({
+                let (released, direct) = (rig.released.clone(), rig.direct.clone());
+                move |load, from| {
+                    direct.lock().unwrap().push(from);
+                    released.lock().unwrap().push(load);
+                }
+            }),
+            Box::new(move |_, _| match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(io::Error::from(io::ErrorKind::HostUnreachable)),
+                _ => Ok(FAST),
+            }),
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        );
+        down.set_round(plan(round, 0));
+        down.hold(0, &item.local.to_string_lossy(), 1);
+        rig.wait_until("the reason", || {
+            build_report(&down.state.lock().unwrap())
+                .waiting
+                .is_some_and(|w| w.problem.is_some())
+        });
+        assert!(rig.released().is_empty());
+        rig.wait_until("the release", || rig.released() == vec![1]);
+        assert!(rig.direct.lock().unwrap()[0].is_some());
+        down.stop();
+    }
+
+    #[test]
+    fn skipping_from_an_episode_on_the_nas_leaves_its_copy_and_its_watch() {
+        let rig = Rig::with_link(FAST);
+        let round = rig.round(2, 1000);
+        let locals: Vec<_> = round.iter().map(|i| i.local.clone()).collect();
+        let (starved_tx, starved) = mpsc::channel();
+        let starved_tx = Mutex::new(starved_tx);
+        rig.copier.set_on_starved(Box::new(move |id| {
+            starved_tx.lock().unwrap().send(id.to_string()).unwrap();
+        }));
+        rig.copier.set_round(plan(round, 0));
+        rig.copier.spawn();
+        rig.copier.hold(0, &locals[0].to_string_lossy(), 1);
+        rig.wait_until("the release", || rig.released() == vec![1]);
+        rig.copier.buffered(0.0, false, true);
+        // The viewer skips while e0 stands still.
+        rig.copier.hold(1, &locals[1].to_string_lossy(), 2);
+        rig.wait_until("e1's release", || rig.released() == vec![1, 2]);
+        rig.copier.buffered(0.0, true, false);
+        rig.wait_until("e1's copy", || locals[1].exists());
+        assert!(!locals[0].exists(), "the passed episode isn't copied");
+        assert!(
+            starved.recv_timeout(Duration::from_millis(500)).is_err(),
+            "the episode left is no longer watched"
+        );
+        rig.copier.stop();
     }
 }

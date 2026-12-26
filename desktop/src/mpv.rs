@@ -11,6 +11,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+use shows_core::direct::DirectFile;
+
 // ── render-API parameter ABI (mpv/render.h) ─────────────────────────────
 pub const MPV_RENDER_PARAM_INVALID: i32 = 0;
 pub const MPV_RENDER_PARAM_API_TYPE: i32 = 1;
@@ -58,6 +60,71 @@ pub struct MpvEventHook {
     pub id: u64,
 }
 
+// ── custom streams (mpv/stream_cb.h) ─────────────────────────────────────
+pub const MPV_ERROR_LOADING_FAILED: c_int = -13;
+
+#[repr(C)]
+pub struct MpvStreamCbInfo {
+    pub cookie: *mut c_void,
+    pub read_fn: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>,
+    pub seek_fn: Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>,
+    pub size_fn: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    pub close_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub cancel_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+type FnStreamOpen = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut MpvStreamCbInfo) -> c_int;
+
+/// Finds the file an address of a custom protocol names.
+type OpenFile = Box<dyn Fn(&str) -> Option<DirectFile> + Send + Sync>;
+
+unsafe extern "C" fn stream_open(
+    user: *mut c_void,
+    uri: *mut c_char,
+    info: *mut MpvStreamCbInfo,
+) -> c_int {
+    let (open, uri) = unsafe { (&*(user as *const OpenFile), CStr::from_ptr(uri)) };
+    let Some(file) = uri.to_str().ok().and_then(open) else {
+        return MPV_ERROR_LOADING_FAILED;
+    };
+    // mpv closes every stream it opened, which frees this.
+    let cookie = Box::into_raw(Box::new(file)) as *mut c_void;
+    unsafe {
+        *info = MpvStreamCbInfo {
+            cookie,
+            read_fn: Some(stream_read),
+            seek_fn: Some(stream_seek),
+            size_fn: Some(stream_size),
+            close_fn: Some(stream_close),
+            cancel_fn: Some(stream_cancel),
+        };
+    }
+    0
+}
+unsafe extern "C" fn stream_read(cookie: *mut c_void, buf: *mut c_char, len: u64) -> i64 {
+    let (file, buf) = unsafe {
+        // mpv's buffer isn't initialized memory; a slice has to be.
+        std::ptr::write_bytes(buf, 0, len as usize);
+        (
+            &*(cookie as *const DirectFile),
+            std::slice::from_raw_parts_mut(buf as *mut u8, len as usize),
+        )
+    };
+    file.read(buf).map_or(-1, |n| n as i64)
+}
+unsafe extern "C" fn stream_seek(cookie: *mut c_void, to: i64) -> i64 {
+    unsafe { &*(cookie as *const DirectFile) }.seek(to.max(0) as u64);
+    to
+}
+unsafe extern "C" fn stream_size(cookie: *mut c_void) -> i64 {
+    unsafe { &*(cookie as *const DirectFile) }.size() as i64
+}
+unsafe extern "C" fn stream_close(cookie: *mut c_void) {
+    drop(unsafe { Box::from_raw(cookie as *mut DirectFile) });
+}
+unsafe extern "C" fn stream_cancel(cookie: *mut c_void) {
+    unsafe { &*(cookie as *const DirectFile) }.cancel();
+}
+
 // ── dynamically-loaded entry points ──────────────────────────────────────
 type FnCreate = unsafe extern "C" fn() -> *mut c_void;
 type FnInit = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -72,6 +139,8 @@ type FnWakeup = unsafe extern "C" fn(*mut c_void);
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnHookAdd = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int;
 type FnHookContinue = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
+type FnStreamCbAddRo =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, FnStreamOpen) -> c_int;
 type FnRenderCtxCreate =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut MpvRenderParam) -> c_int;
 type FnRenderCtxRender = unsafe extern "C" fn(*mut c_void, *mut MpvRenderParam) -> c_int;
@@ -94,6 +163,7 @@ pub struct Api {
     pub free: FnFree,
     pub hook_add: FnHookAdd,
     pub hook_continue: FnHookContinue,
+    pub stream_cb_add_ro: FnStreamCbAddRo,
     pub render_context_create: FnRenderCtxCreate,
     pub render_context_render: FnRenderCtxRender,
     /// Returns mpv's update flags; `MPV_RENDER_UPDATE_FRAME` (bit 0) means a new
@@ -134,6 +204,7 @@ impl Api {
                 free: sym!("mpv_free"),
                 hook_add: sym!("mpv_hook_add"),
                 hook_continue: sym!("mpv_hook_continue"),
+                stream_cb_add_ro: sym!("mpv_stream_cb_add_ro"),
                 render_context_create: sym!("mpv_render_context_create"),
                 render_context_render: sym!("mpv_render_context_render"),
                 render_context_update: sym!("mpv_render_context_update"),
@@ -286,6 +357,19 @@ impl Handle {
     /// Let the hook `id` go on. mpv requires exactly one call per hook event.
     pub fn hook_continue(&self, id: u64) {
         unsafe { (self.api.hook_continue)(self.ctx, id) };
+    }
+
+    /// Have `open` serve every address of `protocol`. It stays for the life of
+    /// the program: mpv may still call it while the core shuts down.
+    pub fn add_protocol(&self, protocol: &str, open: OpenFile) -> Result<(), String> {
+        let name = CString::new(protocol).map_err(|e| e.to_string())?;
+        let user = Box::into_raw(Box::new(open)) as *mut c_void;
+        let r = unsafe { (self.api.stream_cb_add_ro)(self.ctx, name.as_ptr(), user, stream_open) };
+        if r < 0 {
+            Err(format!("mpv_stream_cb_add_ro({protocol}) failed: {r}"))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn wakeup(&self) {

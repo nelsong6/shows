@@ -27,9 +27,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Show;
 use crate::away::{self, Alone, Kept, Note, Said};
+use crate::engine::Show;
 use crate::copier::{CacheReport, Copier, CopyItem, Plan};
+use crate::direct::Direct;
 use crate::engine;
 use crate::home::{Beat, Home, Now, Play, Standing};
 use crate::inbox::Inbox;
@@ -152,8 +153,11 @@ pub trait PlayerOps: Send + Sync {
     fn has_audio(&self, aid: &str) -> bool;
     fn set_playlist_pos(&self, idx: usize);
     /// Let the held load numbered `load` go ahead (see [`Runner::on_load`]).
-    /// One no longer held is ignored.
-    fn release_load(&self, load: u64);
+    /// It opens its own file, or the NAS's as `direct` says. One no longer
+    /// held is ignored.
+    fn release_load(&self, load: u64, direct: Option<Direct>);
+    /// Load the selected entry again, from its start.
+    fn reload_current(&self);
     /// Block until the queued round's playlist is exhausted (mpv goes idle /
     /// playlist-pos -> -1), or stop/shutdown. Detecting the boundary this way —
     /// not by counting end-file events — keeps in-round navigation (skip/prev)
@@ -474,6 +478,10 @@ pub struct Runner {
     inner: Mutex<Inner>,
     /// Keeps the loaded round's next episodes copied into the watching cache.
     copier: Arc<Copier>,
+    /// The episode loaded again because the NAS couldn't keep up, and the spot
+    /// it goes back to once its copy is here. Until then it is still the one
+    /// playing, at that spot.
+    return_to: Arc<Mutex<Option<(String, f64)>>>,
     /// The shared revision [`Runner::check_database`] last saw, so it rereads
     /// the round's watched marks only when the database changed.
     revision_seen: Mutex<Option<i64>>,
@@ -552,6 +560,15 @@ fn spot(shows: &[Show], place: Place) -> Spot {
     }
 }
 
+/// The NAS can't keep up with `episode_id`: load it again, to wait for its copy
+/// and go on from where it is now.
+fn load_again(player: &dyn PlayerOps, return_to: &Mutex<Option<(String, f64)>>, episode_id: &str) {
+    if let Some(spot) = player.time_pos().filter(|p| *p > 1.0) {
+        *return_to.lock().unwrap() = Some((episode_id.to_string(), spot));
+    }
+    player.reload_current();
+}
+
 /// How long a take-over waits for the old leader's exact spot.
 const HANDOVER_WAIT: Duration = Duration::from_millis(1500);
 
@@ -566,10 +583,15 @@ impl Runner {
         mut cb: Callbacks,
     ) -> Runner {
         let releaser = player.clone();
-        let copier = Copier::new(Box::new(move |hook| releaser.release_load(hook)));
+        let copier = Copier::new(Box::new(move |load, direct| {
+            releaser.release_load(load, direct)
+        }));
         if let Some(on_cache) = cb.on_cache.take() {
             copier.set_on_report(on_cache);
         }
+        let return_to = Arc::new(Mutex::new(None));
+        let (starved, back_to) = (player.clone(), return_to.clone());
+        copier.set_on_starved(Box::new(move |id| load_again(&*starved, &back_to, id)));
         Runner {
             replica,
             pending,
@@ -594,6 +616,7 @@ impl Runner {
                 closed: false,
             }),
             copier,
+            return_to,
             revision_seen: Mutex::new(None),
             home: None,
             loaded_version: AtomicU64::new(0),
@@ -941,7 +964,7 @@ impl Runner {
             return None;
         }
         let cur = self.inner.lock().unwrap().playing.clone()?;
-        let position = self.player.time_pos().filter(|p| *p > 1.0)?;
+        let position = self.spot().filter(|p| *p > 1.0)?;
         Some(Place {
             playlist: cur.playlist,
             episode_id: cur.episode_id,
@@ -1458,6 +1481,20 @@ impl Runner {
         self.inner.lock().unwrap().pos = i;
     }
 
+    /// Where the playing episode is, also while it is loaded again.
+    fn spot(&self) -> Option<f64> {
+        self.player.time_pos().or_else(|| {
+            let (episode_id, spot) = self.return_to.lock().unwrap().clone()?;
+            let inner = self.inner.lock().unwrap();
+            (inner.playing.as_ref()?.episode_id == episode_id).then_some(spot)
+        })
+    }
+
+    /// How the player's reading ahead stands ([`Copier::buffered`]).
+    pub fn on_buffer(&self, ahead: f64, full: bool, starving: bool) {
+        self.copier.buffered(ahead, full, starving);
+    }
+
     fn current(&self) -> Option<RoundEntry> {
         let inner = self.inner.lock().unwrap();
         let r = inner.round.as_ref()?;
@@ -1480,7 +1517,7 @@ impl Runner {
             self.player.skip();
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
         };
-        let spot = self.player.time_pos().filter(|p| *p > 1.0);
+        let spot = self.spot().filter(|p| *p > 1.0);
         if let Err(e) = self.record_watched(&cur, spot) {
             return ControlOutcome::failed(
                 "watch_not_recorded",
@@ -1659,7 +1696,7 @@ impl Runner {
     /// The player is about to open round entry `pos`, the file at `path`, and
     /// holds the load numbered `load`. True when it may open now, its file
     /// being in the watching cache; otherwise the copier releases it through
-    /// [`PlayerOps::release_load`] once copied.
+    /// [`PlayerOps::release_load`], to play from the NAS or once copied.
     pub fn on_load(&self, pos: usize, path: &str, load: u64) -> bool {
         self.copier.hold(pos, path, load)
     }
@@ -1690,6 +1727,8 @@ impl Runner {
             return;
         };
         let duration = self.player.duration();
+        let back_to = self.return_to.lock().unwrap().take();
+        let back_to = back_to.and_then(|(id, spot)| (id == cur.episode_id).then_some(spot));
         {
             let mut inner = self.inner.lock().unwrap();
             inner.playing = Some(cur.clone());
@@ -1699,7 +1738,9 @@ impl Runner {
                 index: pos,
                 duration,
             });
-            if let Some(gone) = unrecorded {
+            if let Some(gone) = unrecorded
+                && back_to.is_none()
+            {
                 // Every way of leaving a file records it; this one didn't.
                 log::warn!(
                     "{} ({}) was left by a path that records no leave",
@@ -1732,7 +1773,7 @@ impl Runner {
             self.player.set_audio(aid);
         }
         let resume = self.replica.resume_pos(&cur.episode_id);
-        if let Ok(Some(pos)) = resume
+        if let Some(pos) = back_to.or(resume.as_ref().ok().copied().flatten())
             && pos > 1.0
         {
             self.player.seek_absolute(pos);
@@ -1798,7 +1839,7 @@ impl Runner {
         let Some(cur) = self.inner.lock().unwrap().playing.clone() else {
             return;
         };
-        let Some(pos) = self.player.time_pos().filter(|p| *p > 1.0) else {
+        let Some(pos) = self.spot().filter(|p| *p > 1.0) else {
             return;
         };
         let unmoved = matches!(
@@ -1843,7 +1884,7 @@ impl Runner {
     /// Record leaving the loaded episode from a control, where the player
     /// still holds it: its position and length are read now.
     fn leave_now(&self, reason: LeaveReason) {
-        self.leave(reason, self.player.time_pos(), self.player.duration());
+        self.leave(reason, self.spot(), self.player.duration());
     }
 
     /// Record that playback left the loaded episode (contract "Leaves"), at
@@ -2139,8 +2180,8 @@ impl Runner {
     /// `pos`: delete what else is in the playlist's folder (keeping a round
     /// file's part-done copy, and the projected next round's files) and a
     /// folder whose playlist no longer exists, then hand the round and the
-    /// next one to the copier. Nothing here waits for a copy: the player holds
-    /// each episode's load until its file is here.
+    /// next one to the copier. Nothing here waits for a copy: the copier settles
+    /// where each episode's load opens from.
     fn load_cache(&self, playlist: &str, round: &[RoundEntry], pos: usize) {
         if cfg!(test) {
             return;
@@ -2385,6 +2426,7 @@ mod tests {
         skips: AtomicUsize,
         prevs: AtomicUsize,
         clears: AtomicUsize,
+        reloads: AtomicUsize,
         time: Mutex<Option<f64>>,
         length: Mutex<Option<f64>>,
         seeked: Mutex<Option<f64>>,
@@ -2445,7 +2487,10 @@ mod tests {
         fn has_audio(&self, aid: &str) -> bool {
             self.has_track(aid)
         }
-        fn release_load(&self, _hook: u64) {}
+        fn release_load(&self, _load: u64, _direct: Option<Direct>) {}
+        fn reload_current(&self) {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+        }
         fn set_playlist_pos(&self, idx: usize) {
             *self.playlist_pos.lock().unwrap() = Some(idx);
         }
@@ -3733,6 +3778,46 @@ mod tests {
                 .episode_id,
             cur.episode_id
         );
+    }
+
+    #[test]
+    fn an_episode_loaded_again_for_its_copy_keeps_its_spot_and_is_left_once() {
+        // The NAS couldn't keep up at 1234 s; the last saved spot is older.
+        let r = replica(&[show("s1", "nelson", &["a", "b"])]);
+        let p = Arc::new(FakePlayer::default());
+        let run = runner(
+            r.clone(),
+            p.clone(),
+            "nelson",
+            StopFlag::new(),
+            Callbacks::default(),
+        );
+        set_round(&run);
+        let cur = run.current().unwrap();
+        r.set_resume(&cur.episode_id, Some(200.0)).unwrap();
+        run.on_file_loaded(0);
+        *p.time.lock().unwrap() = Some(1234.0);
+        load_again(&*p, &run.return_to, &cur.episode_id);
+        assert_eq!(p.reloads.load(Ordering::SeqCst), 1);
+
+        // While it waits for its copy the player has no time, but the place
+        // is still known, to save and to skip from.
+        *p.time.lock().unwrap() = None;
+        run.save_resume();
+        assert_eq!(r.resume_pos(&cur.episode_id).unwrap(), Some(1234.0));
+        assert!(run.inner.lock().unwrap().visit.is_some(), "it wasn't left");
+
+        r.set_resume(&cur.episode_id, Some(200.0)).unwrap();
+        run.on_file_loaded(0);
+        assert_eq!(*p.seeked.lock().unwrap(), Some(1234.0));
+        assert!(run.return_to.lock().unwrap().is_none());
+
+        // Loaded again and skipped before its copy is here.
+        *p.time.lock().unwrap() = Some(1300.0);
+        load_again(&*p, &run.return_to, &cur.episode_id);
+        *p.time.lock().unwrap() = None;
+        run.skip();
+        assert_eq!(r.resume_pos(&cur.episode_id).unwrap(), Some(1300.0));
     }
 
     #[test]

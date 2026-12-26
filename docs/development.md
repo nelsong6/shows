@@ -55,14 +55,19 @@ with the installed bundle's `libmpv-2.dll` on PATH, run:
 cargo test --locked -j 4 --target-dir D:\agents\build\shows\cargo -p shows-desktop gl::tests::preview_preserves_rendered_video_orientation -- --ignored
 ```
 
-The load hold, its hand-over to the copier and the round's start (contract C1,
-C2, C4, C7) have their own libmpv tests, with no video, audio or window:
+The load hold, its hand-over to the copier, the round's start and playing from
+a NAS that goes away (contract C1, C2, C4, C7-C11) have their own libmpv tests, with no video, audio or window:
 generated tones and WAV files stand in for episodes. They run with the rest of the
 workspace's tests and need `libmpv-2.dll` on PATH: CI's Windows test job and
 `pull-request check` put the release's pinned download there
 (`release/dependencies.json`, through pipeline-templates' `suites/rust/downloads.mjs`),
 and `.\scripts\dev-shows.ps1 test` puts the installed release's there. A bare
 `cargo test` without it fails them, saying so.
+
+How long a jump takes to its first picture, and whether an uncached episode plays
+without standing still while others copy, is measured on real files by the ignored
+`player::tests::measure_jump_to_first_picture` (`SHOWS_BENCH_FILES`,
+`SHOWS_BENCH_CACHE`, `SHOWS_BENCH_PLAY`; see the test).
 
 The orientation test uses a hidden GPU surface and an isolated white-top/black-bottom image,
 without opening a player window or accessing the library. It requires
