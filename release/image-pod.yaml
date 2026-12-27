@@ -13,6 +13,14 @@ spec:
     home.romaine.life/node: ci
   tolerations:
     - {key: home.romaine.life/node, value: ci, effect: NoSchedule}
+  # Nothing is installed at start: crane, which lays and pushes the image, comes out of its own image, by digest: v0.22.1, in the form that has a cp.
+  # It is a static program.
+  initContainers:
+    - name: crane
+      image: artifacts.home.romaine.life/gcr/go-containerregistry/crane:debug@sha256:e78770b31258a3846f878036d9c1f63fbe4c871f9f56990bf77fd95c013e3c1b
+      command: [/busybox/cp, /ko-app/crane, /tools/]
+      volumeMounts:
+        - {name: tools, mountPath: /tools}
   containers:
     - name: image
       image: artifacts.home.romaine.life/dockerhub/library/rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
@@ -22,9 +30,12 @@ spec:
         limits: {cpu: "4", memory: 4Gi}
       volumeMounts:
         - {name: w, mountPath: /w}
+        - {name: tools, mountPath: /tools, readOnly: true}
         - {name: bao, mountPath: /run/bao, readOnly: true}
   volumes:
     - name: w
+      emptyDir: {}
+    - name: tools
       emptyDir: {}
     - name: bao
       projected:
