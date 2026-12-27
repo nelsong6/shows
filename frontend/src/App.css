@@ -2210,13 +2210,18 @@ ul.queue li .q-cache {
 
 /* A show's two rows of buttons stay at the pane's top while its episodes scroll under them.
    The negative margins and top are .settings-content's padding, so the block looks the same
-   stuck or not, and its background is solid because the pane lets the video through. */
+   stuck or not, and its background is solid because the pane lets the video through.
+   In a smaller window the rows wrap and would cover the episodes, so there they scroll. */
 .show-overview-head {
-  position: sticky;
   top: -24px;
   z-index: 1;
   margin: -24px -32px 16px;
   padding: 24px 32px 16px;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
+}
+@media (min-width: 800px) and (min-height: 600px) {
+  .show-overview-head {
+    position: sticky;
+  }
 }
