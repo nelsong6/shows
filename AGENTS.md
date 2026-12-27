@@ -66,7 +66,7 @@ frontend/             Vite, React, and TypeScript overlay
 docs/
   feature-contracts/  durable behavior and UI contracts
 at-app.toml           at-update's manifest: how every home PC installs a release
-scripts/              development loop and library audit
+scripts/              development loop
 ```
 
 The root Go module and stale README descriptions are historical residue; do not infer a currently deployed Go API from them. Verify architecture against the Cargo workspace and the feature contracts.
@@ -114,6 +114,8 @@ New-PSDrive -Name S -PSProvider FileSystem -Root "\\NelsonNAS\files" -Persist
 ```
 
 Show roots live in `S:\Jellyfin\Shows\<Title (Year)>`, films in `S:\Jellyfin\Movies`: the one folder Jellyfin reads, so every show on a list is in Jellyfin too. A show that is one season of a series has its root in that series' folder (`Fallout (2024)\Fallout - Season 2`). Downloads in progress are in `S:\Jellyfin\.incomplete`; qBittorrent finishes them into `Shows`, or `Movies` with the `movies` category (nelsong6/torrent). See `docs/new-computer-setup.md` for install, database, and file-cache checks.
+
+Putting something new on a list, the folders kept off on purpose, and what never to tell Nelson about a show: `docs/library.md`.
 
 ## Build and local testing
 
