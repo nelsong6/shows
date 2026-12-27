@@ -1390,11 +1390,21 @@ function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
   );
 }
 
+// Playback stopped: over the whole picture, so it can't be missed.
 function WontOpen({ episode }: { episode: NonNullable<Status['unopened']> }) {
+  const gone = episode.gone > 0;
   return (
-    <div className="copy-wait danger" role="alert">
-      <div className="copy-wait-title">{episode.show_name} won't open</div>
-      <div className="copy-wait-detail">{episode.reason}. Play tries it again; N moves on and leaves it unwatched.</div>
+    <div className="stopped" role="alert">
+      <div className="stopped-title">
+        {gone ? 'Downloaded file is gone' : "Episode won't open"}
+      </div>
+      <div className="stopped-show">{episode.show_name}</div>
+      <div>{episode.reason}.</div>
+      {episode.gone > 1 && <div>{episode.gone} of this round's downloaded episodes are gone.</div>}
+      <div className="stopped-path">{episode.local_path}</div>
+      <div>
+        Playback stopped here. Play {gone ? 'gets it from the NAS again' : 'tries it again'}; N moves on and leaves it unwatched.
+      </div>
     </div>
   );
 }

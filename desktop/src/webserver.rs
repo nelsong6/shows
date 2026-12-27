@@ -110,6 +110,7 @@ pub struct StatusFileSync {
     pub copied: usize,
     pub cached: usize,
     pub missing: usize,
+    pub gone: usize,
     pub failed: usize,
     pub summary: String,
     pub incomplete: bool,
@@ -227,6 +228,7 @@ impl StatusPatch {
                 json!({
                     "episode_id": e.episode_id,
                     "show_name": e.show_name,
+                    "gone": e.gone,
                     "reason": e.reason,
                     "local_path": e.local_path,
                     "source_path": e.source_path,
@@ -270,6 +272,7 @@ impl StatusPatch {
                 "copied": report.copied,
                 "cached": report.cached,
                 "missing": report.missing,
+                "gone": report.gone,
                 "failed": report.failed,
                 "summary": report.summary,
                 "incomplete": report.incomplete,
@@ -1718,10 +1721,25 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
     }
     if let Some(unopened) = status.get("unopened").and_then(Value::as_object) {
         let text = |key: &str| unopened.get(key).and_then(Value::as_str).unwrap_or("");
+        let gone = unopened.get("gone").and_then(Value::as_u64).unwrap_or(0);
+        let (title, play) = match gone {
+            0 => (
+                format!("{} won't open", text("show_name")),
+                "Play tries it again",
+            ),
+            _ => (
+                format!("{}: the downloaded file is gone", text("show_name")),
+                "Play gets it from the NAS again",
+            ),
+        };
+        let others = match gone {
+            0 | 1 => String::new(),
+            n => format!("{n} of this round's downloaded episodes are gone. "),
+        };
         alerts.push(json!({
             "level": "danger",
-            "title": format!("{} won't open", text("show_name")),
-            "message": format!("{}. Playback waits here: Play tries it again, Skip moves on and leaves it unwatched.", text("reason")),
+            "title": title,
+            "message": format!("{}. {others}Playback stopped here: {play}, Skip moves on and leaves it unwatched.", text("reason")),
             "detail": format!("{}\n{}", text("local_path"), text("source_path")),
         }));
     }
@@ -1735,6 +1753,7 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or("some files were not ready");
+        let gone = file_sync.get("gone").and_then(Value::as_u64).unwrap_or(0) > 0;
         let mut detail_parts = Vec::new();
         if let Some(problems) = file_sync.get("problems").and_then(Value::as_array) {
             for problem in problems.iter().take(3) {
@@ -1763,8 +1782,8 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
             detail_parts.join("\n")
         };
         alerts.push(json!({
-            "level": "warning",
-            "title": "Some episodes can't be copied",
+            "level": if gone { "danger" } else { "warning" },
+            "title": if gone { "Downloaded episodes were deleted from this PC" } else { "Some episodes can't be copied" },
             "message": summary,
             "detail": detail,
         }));
@@ -1845,6 +1864,7 @@ fn header(name: &str, value: &str) -> Header {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shows_core::runner::PlayerOps as _;
     use std::io::Read;
 
     #[test]
@@ -2390,80 +2410,150 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         assert!(alerts[0]["detail"].as_str().unwrap().contains("Example"));
     }
 
+    /// The app from the library to the screen, on episodes in `dir`, with the
+    /// real mpv.
+    struct App {
+        library: Arc<Replica>,
+        server: Arc<ControlServer>,
+        player: Arc<Player>,
+        runner: Arc<Runner>,
+        stop: Arc<shows_core::runner::StopFlag>,
+        looping: std::thread::JoinHandle<()>,
+    }
+
+    impl App {
+        fn open(dir: &Path) -> App {
+            let library = Arc::new(Replica::new(":memory:"));
+            for show in ["One", "Two"] {
+                let root = dir.join(show);
+                library
+                    .create_show("p", show, root.to_str().unwrap(), &["e.mkv".to_string()])
+                    .unwrap();
+            }
+            let choice = Arc::new(PlaylistChoice::in_memory(Some("p")));
+            let server = ControlServer::new(library.clone(), choice.clone());
+            let player = crate::player::tests::headless();
+            let stop = shows_core::runner::StopFlag::new();
+            let runner = Arc::new(Runner::new(
+                library.clone(),
+                Arc::new(shows_core::pending::PendingWatches::for_database(dir, "db")),
+                Arc::new(shows_core::leaves::LeaveLog::for_database(dir, "db", "PC")),
+                player.clone(),
+                choice,
+                stop.clone(),
+                shows_core::runner::Watching::new(dir.join("watching"), dir.join("downloads")),
+                shows_core::runner::Callbacks {
+                    on_unopened: Some(crate::say_unopened(server.clone())),
+                    ..Default::default()
+                },
+            ));
+            crate::connect_player(&player, &runner);
+            let opened = runner.clone();
+            player.set_on_file_loaded(Box::new(move |pos| opened.on_file_loaded(pos)));
+            server.set_runner(runner.clone());
+            let looped = runner.clone();
+            let looping = std::thread::spawn(move || looped.run());
+            App {
+                library,
+                server,
+                player,
+                runner,
+                stop,
+                looping,
+            }
+        }
+
+        fn until<T>(&self, what: &str, ready: impl Fn() -> Option<T>) -> T {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(found) = ready() {
+                    return found;
+                }
+                assert!(std::time::Instant::now() < deadline, "never: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The first alert's title, once it is one of `ending` and not `but`.
+        fn alert(&self, ending: &str, but: &str) -> String {
+            self.until(ending, || {
+                let status = self.server.status.lock().unwrap().clone();
+                let title = status_alerts(&status)[0]["title"].as_str()?.to_string();
+                (title.ends_with(ending) && title != but).then_some(title)
+            })
+        }
+
+        fn plays(&self) -> bool {
+            self.player.duration().is_some()
+        }
+
+        fn close(self) {
+            self.stop.set();
+            self.looping.join().unwrap();
+        }
+    }
+
+    /// `show`'s episode as the library names it, joined by a backslash.
+    fn source(dir: &Path, show: &str) -> std::path::PathBuf {
+        format!("{}\\e.mkv", dir.join(show).display()).into()
+    }
+
     #[test]
     fn an_episode_that_wont_open_reaches_the_screen_and_stays_until_a_person_skips_it() {
         // From mpv itself to the alert: what Dec 24 lacked at every step.
         let dir = tempfile::tempdir().unwrap();
-        let library = Arc::new(Replica::new(":memory:"));
         for show in ["One", "Two"] {
-            let root = dir.path().join(show);
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join("e.mkv"), "no video at all").unwrap();
-            library
-                .create_show("p", show, root.to_str().unwrap(), &["e.mkv".to_string()])
-                .unwrap();
+            std::fs::create_dir_all(dir.path().join(show)).unwrap();
+            std::fs::write(source(dir.path(), show), "no video at all").unwrap();
         }
-        let choice = Arc::new(PlaylistChoice::in_memory(Some("p")));
-        let server = ControlServer::new(library.clone(), choice.clone());
-        let player = crate::player::tests::headless();
-        let stop = shows_core::runner::StopFlag::new();
-        let runner = Arc::new(Runner::new(
-            library.clone(),
-            Arc::new(shows_core::pending::PendingWatches::for_database(
-                dir.path(),
-                "db",
-            )),
-            Arc::new(shows_core::leaves::LeaveLog::for_database(
-                dir.path(),
-                "db",
-                "PC",
-            )),
-            player.clone(),
-            choice,
-            stop.clone(),
-            dir.path().join("watching"),
-            shows_core::runner::Callbacks {
-                on_unopened: Some(crate::say_unopened(server.clone())),
-                ..Default::default()
-            },
-        ));
-        crate::connect_player(&player, &runner);
-        server.set_runner(runner.clone());
-        let looping = {
-            let runner = runner.clone();
-            std::thread::spawn(move || runner.run())
-        };
-        let shown = |other_than: &str| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            loop {
-                let status = server.status.lock().unwrap().clone();
-                let title = status_alerts(&status)[0]["title"]
-                    .as_str()
-                    .map(str::to_string);
-                if let Some(title) = title.filter(|t| t.ends_with("won't open") && t != other_than)
-                {
-                    return title;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the screen never said so"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        let first = shown("");
-        assert_eq!(runner.skip().status(), "passed_unopened");
-        let second = shown(&first);
-        assert_ne!(first, second);
-        for show in library.active_shows("p").unwrap() {
+        let app = App::open(dir.path());
+        let first = app.alert("won't open", "");
+        assert_eq!(app.runner.skip().status(), "passed_unopened");
+        app.alert("won't open", &first);
+        for show in app.library.active_shows("p").unwrap() {
             assert!(show.episodes[0].watched_at.is_none());
         }
-        stop.set();
-        looping.join().unwrap();
+        app.close();
+    }
+
+    #[test]
+    fn downloads_deleted_while_shows_was_closed_stop_playback_though_the_nas_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for show in ["One", "Two"] {
+            std::fs::create_dir_all(dir.path().join(show)).unwrap();
+            crate::player::tests::wav(&source(dir.path(), show), 60);
+        }
+        let copies = ["One", "Two"].map(|s| dir.path().join("watching/p").join(s).join("e.mkv"));
+        let recorded = || {
+            let text = std::fs::read_to_string(dir.path().join("downloads")).unwrap_or_default();
+            (text.lines().count() == 2 && copies.iter().all(|c| c.exists())).then_some(())
+        };
+        let app = App::open(dir.path());
+        app.until("both downloaded", recorded);
+        app.until("the first plays", || app.plays().then_some(()));
+        app.close();
+
+        std::fs::remove_dir_all(dir.path().join("watching")).unwrap();
+        let app = App::open(dir.path());
+        let first = app.alert("the downloaded file is gone", "");
+        assert!(!app.plays(), "stopped, though the NAS has it");
+        app.until("it is paused, so Play plays", || {
+            app.player.paused().then_some(())
+        });
+        assert!(copies.iter().all(|c| !c.exists()), "and not fetched again");
+        // The next is gone too, so moving on stops there.
+        app.runner.skip();
+        app.alert("the downloaded file is gone", &first);
+        assert!(!app.plays());
+        // Play is a person's word to get this one back.
+        app.runner.play();
+        app.until("it plays", || app.plays().then_some(()));
+        app.close();
     }
 
     fn wont_open() -> Unopened {
         Unopened {
+            gone: 0,
             episode_id: "e1".into(),
             show_name: "Narcos".into(),
             local_path: "/cache/e1.mkv".into(),
@@ -2489,6 +2579,19 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
                 .as_str()
                 .unwrap()
                 .contains("/nas/e1.mkv")
+        );
+        let gone = Unopened {
+            gone: 3,
+            ..wont_open()
+        };
+        status.extend(StatusPatch::unopened(Some(&gone)).fields);
+        let alert = &status_alerts(&status)[0];
+        assert_eq!(alert["title"], "Narcos: the downloaded file is gone");
+        assert!(
+            alert["message"]
+                .as_str()
+                .unwrap()
+                .contains("3 of this round's")
         );
         status.extend(StatusPatch::unopened(None).fields);
         assert_eq!(status_alerts(&status).as_array().unwrap().len(), 0);

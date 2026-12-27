@@ -167,7 +167,10 @@ impl House {
                 screen.clone(),
                 Arc::new(choice),
                 stop.clone(),
-                self.dir.path().join(format!("{name}-watching")),
+                shows_core::runner::Watching::new(
+                    self.dir.path().join(format!("{name}-watching")),
+                    self.dir.path().join(format!("{name}-downloads")),
+                ),
                 Callbacks::default(),
             )
             .with_home(home.clone(), Kept::open(folder)),

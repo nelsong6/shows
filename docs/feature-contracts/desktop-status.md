@@ -80,10 +80,11 @@ sent again whenever one changes:
 - `copied`: files this round copied from the NAS.
 - `cached`: round files whole in the cache, including copies used while the NAS is away.
 - `missing`: files the NAS answers for but doesn't have.
+- `gone`: files downloaded before and deleted by something other than Shows (C13).
 - `failed`: files whose last copy failed; each is tried again.
 - `ready`: the episode IDs of the round's files whole in the cache.
 - `summary`: concise human-readable count summary.
-- `incomplete`: true when `missing > 0 || failed > 0`.
+- `incomplete`: true when `missing > 0 || failed > 0 || gone > 0`.
 - `problems`: capped example list for alerts.
 
 Each problem contains `episode_id`, `show_name`, `source_path`, `local_path`,
@@ -117,6 +118,7 @@ the NAS.
 
 - `unopened`: `null`, or the episode playback stands on because its file won't
   open (A2 in [round-and-advance.md](round-and-advance.md)): `episode_id`,
-  `show_name`, `reason`, `local_path` and `source_path`. The overlay shows it
-  over the video and keeps the controls up; it is also the first alert.
+  `show_name`, `gone` (not 0 when its downloaded file was deleted: how many of the
+  round's were), `reason`, `local_path` and `source_path`. The overlay covers the
+  whole picture with it and keeps the controls up; it is also the first alert.
 - `alerts`: derived server-side from status, database and file-sync state.

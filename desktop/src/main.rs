@@ -37,7 +37,7 @@ use shows_core::leaves::LeaveLog;
 use shows_core::pending::PendingWatches;
 use shows_core::playlist::PlaylistChoice;
 use shows_core::replica::Replica;
-use shows_core::runner::{Callbacks, PlayerOps, Runner, StopFlag};
+use shows_core::runner::{Callbacks, PlayerOps, Runner, StopFlag, Watching};
 use shows_core::service::{Service, Token};
 use shows_core::sign_in::SignIn;
 use webserver::{
@@ -439,6 +439,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     copied: report.copied,
                     cached: report.cached,
                     missing: report.missing,
+                    gone: report.gone,
                     failed: report.failed,
                     summary: report.summary(),
                     incomplete: report.incomplete(),
@@ -485,7 +486,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             player.clone() as Arc<dyn PlayerOps>,
             choice,
             stop.clone(),
-            watching_dir()?,
+            Watching::new(watching_dir()?, data_dir().join("downloads.jsonl")),
             cb,
         )
         .with_inbox(inbox)

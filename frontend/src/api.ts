@@ -76,6 +76,8 @@ export type FileSyncStatus = {
   copied: number;
   cached: number;
   missing: number;
+  // Downloaded before, and deleted by something other than Shows.
+  gone: number;
   failed: number;
   summary: string;
   incomplete: boolean;
@@ -161,6 +163,8 @@ export type Status = {
   unopened?: {
     episode_id: string;
     show_name: string;
+    // Not 0 when its downloaded file was deleted: how many of the round's were.
+    gone: number;
     reason: string;
     local_path: string;
     source_path: string;

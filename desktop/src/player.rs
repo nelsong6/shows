@@ -960,7 +960,7 @@ pub(crate) mod tests {
     }
 
     /// `seconds` of silence as a WAV file.
-    fn wav(path: &std::path::Path, seconds: u32) {
+    pub(crate) fn wav(path: &std::path::Path, seconds: u32) {
         let rate: u32 = 8000;
         let data = vec![0u8; (rate * seconds) as usize];
         let mut b = Vec::new();
@@ -1006,9 +1006,10 @@ pub(crate) mod tests {
 
         let player = headless();
         let releaser = player.clone();
-        let copier = Copier::new(Box::new(move |load, direct| {
-            releaser.release_load(load, direct)
-        }));
+        let copier = Copier::new(
+            Box::new(move |load, direct| releaser.release_load(load, direct)),
+            shows_core::downloads::Downloads::open(dir.path().join("downloads")),
+        );
         let holder = copier.clone();
         player.set_on_load(Box::new(move |pos, path, load| {
             holder.hold(pos, &path, load)
@@ -1183,9 +1184,10 @@ pub(crate) mod tests {
 
             let player = headless();
             let releaser = player.clone();
-            let copier = Copier::new(Box::new(move |load, direct| {
-                releaser.release_load(load, direct)
-            }));
+            let copier = Copier::new(
+                Box::new(move |load, direct| releaser.release_load(load, direct)),
+                shows_core::downloads::Downloads::open(dir.path().join("downloads")),
+            );
             let holder = copier.clone();
             player.set_on_load(Box::new(move |pos, path, load| {
                 holder.hold(pos, &path, load)

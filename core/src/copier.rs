@@ -31,6 +31,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::direct::{Direct, link_rate, needed_rate};
+use crate::downloads::Downloads;
 use crate::runner::{FileSyncProblem, FileSyncReport};
 
 /// Episodes kept copied: the one playing and the four after it.
@@ -78,8 +79,11 @@ enum FileState {
     Unknown,
     /// Whole on disk when last looked at, with this many bytes. Anything can
     /// delete a cached file, so this is never taken as so when a file is about
-    /// to be opened: see [`State::recheck`].
+    /// to be opened: see [`Copier::recheck`].
     Ready(u64),
+    /// Downloaded, and deleted since by something other than Shows. Nothing
+    /// brings it back until a person says so ([`Copier::download_again`]).
+    Gone,
     /// On the NAS, not (wholly) on disk.
     Absent,
     /// Being copied now.
@@ -186,27 +190,6 @@ struct State {
     changed: bool,
 }
 
-impl State {
-    /// Look again at what was found on disk: entry `index`, about to be
-    /// opened, and the window's. A file gone or cut short since is copied again.
-    fn recheck(&mut self, index: usize) {
-        let mut look: Vec<usize> = window(self).collect();
-        look.push(index);
-        for i in look {
-            if let FileState::Ready(bytes) = self.states[i]
-                && whole_here(&self.round[i].local) != Some(bytes)
-            {
-                log::warn!(
-                    "the copy of {} is gone from this PC or was changed: {:?}",
-                    self.round[i].show_name,
-                    self.round[i].local
-                );
-                self.states[i] = FileState::Unknown;
-            }
-        }
-    }
-}
-
 /// The size of the file at `local`, if there is one with anything in it.
 fn whole_here(local: &Path) -> Option<u64> {
     fs::metadata(local)
@@ -216,6 +199,7 @@ fn whole_here(local: &Path) -> Option<u64> {
 }
 
 pub struct Copier {
+    downloads: Arc<Downloads>,
     state: Mutex<State>,
     cv: Condvar,
     /// Let the player load the file a hold was waiting for.
@@ -235,6 +219,8 @@ enum Fetched {
     },
     Absent,
     Missing(String),
+    /// Downloaded before, and deleted by something other than Shows.
+    Gone,
     Failed(String),
     /// The copy stopped because its episode is no longer wanted; its
     /// `.partial` stays.
@@ -252,17 +238,25 @@ enum CopyEnd {
 }
 
 impl Copier {
-    pub fn new(release: Release) -> Arc<Copier> {
-        Self::with(release, Box::new(link_rate), RETRY_AFTER, STARVED_FOR)
+    pub fn new(release: Release, downloads: Arc<Downloads>) -> Arc<Copier> {
+        Self::with(
+            release,
+            downloads,
+            Box::new(link_rate),
+            RETRY_AFTER,
+            STARVED_FOR,
+        )
     }
 
     fn with(
         release: Release,
+        downloads: Arc<Downloads>,
         probe: Probe,
         retry_after: Duration,
         starved_for: Duration,
     ) -> Arc<Copier> {
         Arc::new(Copier {
+            downloads,
             state: Mutex::new(State {
                 generation: 0,
                 round: Vec::new(),
@@ -314,6 +308,9 @@ impl Copier {
             s.round = plan.round;
             s.round.extend(plan.ahead);
             s.states = vec![FileState::Unknown; s.round.len()];
+            for i in 0..s.round.len() {
+                self.notice_gone(&mut s, i);
+            }
             s.pos = plan.pos;
             s.held = None;
             s.direct = None;
@@ -347,8 +344,10 @@ impl Copier {
             match s.round.get(index) {
                 Some(item) if index < s.round_len && item.local == Path::new(path) => {
                     s.pos = index;
-                    s.recheck(index);
+                    self.recheck(&mut s, index);
                     match s.states[index] {
+                        // It fails to open, and playback stops there (A2, C13).
+                        FileState::Gone => (true, "downloaded before, and gone"),
                         FileState::Ready(_) => (true, "on disk"),
                         _ => {
                             let settle = s.too_slow.is_none();
@@ -407,6 +406,7 @@ impl Copier {
             let open = match verdict {
                 Verdict::Local(bytes) => {
                     s.states[index] = FileState::Ready(bytes);
+                    self.downloads.add(&item.local);
                     log::info!("load {load}: plays the copy here");
                     None
                 }
@@ -593,6 +593,62 @@ impl Copier {
         }
     }
 
+    /// When entry `index`'s downloaded file is gone: how many of the round's
+    /// are, it included.
+    pub fn gone(&self, index: usize) -> Option<usize> {
+        let s = self.state.lock().unwrap();
+        matches!(s.states.get(index)?, FileState::Gone).then(|| {
+            let round = &s.states[..s.round_len];
+            round
+                .iter()
+                .filter(|f| matches!(f, FileState::Gone))
+                .count()
+        })
+    }
+
+    /// A person was told entry `index`'s file is gone and pressed play: it is
+    /// fetched like one that was never here.
+    pub fn download_again(&self, index: usize) {
+        let mut s = self.state.lock().unwrap();
+        if matches!(s.states.get(index), Some(FileState::Gone)) {
+            let local = s.round[index].local.clone();
+            log::info!("fetching the lost {local:?} again, as asked");
+            self.downloads.forget(|p| p == local);
+            s.states[index] = FileState::Unknown;
+        }
+    }
+
+    /// Look again at what was found on disk: entry `index`, about to be
+    /// opened, and the window's.
+    fn recheck(&self, s: &mut State, index: usize) {
+        let mut look: Vec<usize> = window(s).collect();
+        look.push(index);
+        for i in look {
+            self.notice_gone(s, i);
+            if let FileState::Ready(bytes) = s.states[i]
+                && whole_here(&s.round[i].local) != Some(bytes)
+            {
+                log::warn!("the downloaded file was changed: {:?}", s.round[i].local);
+                s.states[i] = FileState::Unknown;
+            }
+        }
+    }
+
+    fn notice_gone(&self, s: &mut State, i: usize) {
+        let was = matches!(s.states[i], FileState::Gone);
+        let lost = self.downloads.lost(&s.round[i].local);
+        if lost && !was {
+            log::error!(
+                "the downloaded {} is gone, and Shows didn't delete it: {:?}",
+                s.round[i].show_name,
+                s.round[i].local
+            );
+            s.states[i] = FileState::Gone;
+        } else if was && !lost {
+            s.states[i] = FileState::Unknown;
+        }
+    }
+
     /// The player dropped the held load numbered `load`: playback moved on
     /// before it opened, so it is no longer waited on.
     pub fn abandon(&self, load: u64) {
@@ -649,6 +705,9 @@ impl Copier {
                 }
             };
             let fetched = self.fetch(&item, copy, generation, index);
+            if matches!(fetched, Fetched::Ready { .. }) {
+                self.downloads.add(&item.local);
+            }
             if matches!(fetched, Fetched::Stopped) {
                 return;
             }
@@ -667,6 +726,7 @@ impl Copier {
                         }
                         Fetched::Absent | Fetched::Unwanted => FileState::Absent,
                         Fetched::Missing(reason) => FileState::Missing(reason),
+                        Fetched::Gone => FileState::Gone,
                         Fetched::Failed(reason) => {
                             log::warn!("copy failed: {:?}: {reason}", item.source);
                             FileState::Failed {
@@ -676,8 +736,10 @@ impl Copier {
                         }
                         Fetched::Stopped => unreachable!("returned above"),
                     };
-                    let settled =
-                        matches!(s.states[index], FileState::Ready(_) | FileState::Missing(_));
+                    let settled = matches!(
+                        s.states[index],
+                        FileState::Ready(_) | FileState::Missing(_) | FileState::Gone
+                    );
                     match &s.held {
                         Some(held) if held.index == index && settled => {
                             s.held.take().map(|held| held.hook)
@@ -696,6 +758,14 @@ impl Copier {
     /// Check `item`'s file, entry `index` of round `generation`, and copy it
     /// when `copy` and it isn't whole here.
     fn fetch(&self, item: &CopyItem, copy: bool, generation: u64, index: usize) -> Fetched {
+        if self.downloads.lost(&item.local) {
+            log::error!(
+                "the downloaded {} is gone, and Shows didn't delete it: {:?}",
+                item.show_name,
+                item.local
+            );
+            return Fetched::Gone;
+        }
         let local_len = whole_here(&item.local);
         let total = match fs::metadata(&item.source) {
             Ok(m) => m.len(),
@@ -844,6 +914,8 @@ impl Copier {
     }
 }
 
+/// Said of a downloaded file that is gone.
+pub const GONE: &str = "It was downloaded to this PC, and the file is gone. Shows didn't delete it";
 const NOT_THERE: &str = "It isn't on the NAS";
 
 /// What a look at a file on the NAS finds, in this order. A file not found
@@ -957,6 +1029,10 @@ fn build_report(s: &State) -> CacheReport {
             FileState::Missing(reason) => {
                 sync.missing += 1;
                 Some(reason.clone())
+            }
+            FileState::Gone => {
+                sync.gone += 1;
+                Some(GONE.into())
             }
             FileState::Failed { reason, .. } => {
                 sync.failed += 1;
@@ -1074,6 +1150,7 @@ mod tests {
                     from.lock().unwrap().push(direct);
                     sink.lock().unwrap().push(load);
                 }),
+                Downloads::open(dir.path().join("downloads")),
                 Box::new(move |_, _| Ok(rate)),
                 Duration::from_millis(200),
                 Duration::from_millis(300),
@@ -1247,28 +1324,49 @@ mod tests {
         rig.copier.stop();
     }
 
-    #[test]
-    fn copies_deleted_after_they_were_made_are_noticed_when_they_are_to_play() {
-        // Dec 24: the cache was deleted under a running player, which opened
-        // four episodes from where they no longer were and passed over them.
-        let rig = Rig::new();
+    /// Four downloaded episodes, then deleted by something other than Shows, as
+    /// on Dec 24.
+    fn deleted() -> (Rig, Vec<CopyItem>) {
+        let rig = Rig::with_link(1e12);
         let round = rig.round(4, 100);
         rig.copier.set_round(plan(round.clone(), 0));
         rig.copier.spawn();
-        let all_here = || round.iter().all(|i| i.local.exists());
         rig.wait_until("the copies", || {
             let s = rig.copier.state.lock().unwrap();
-            all_here() && s.states.iter().all(|f| matches!(f, FileState::Ready(_)))
+            s.states.iter().all(|f| matches!(f, FileState::Ready(_)))
         });
         for item in &round {
             fs::remove_file(&item.local).unwrap();
         }
+        (rig, round)
+    }
+
+    #[test]
+    fn a_downloaded_file_that_is_gone_is_neither_fetched_again_nor_played_from_the_nas() {
+        let (rig, round) = deleted();
         let next = round[1].local.to_string_lossy().into_owned();
-        assert!(!rig.copier.hold(1, &next, 1), "it isn't there to open");
-        rig.wait_until("the release", || rig.released() == vec![1]);
-        rig.wait_until("the window's copies again", || {
-            round[1..].iter().all(|i| i.local.exists())
-        });
+        // It is let go to open the file that isn't there, which stops playback.
+        assert!(rig.copier.hold(1, &next, 1));
+        assert_eq!(rig.copier.gone(1), Some(3), "it and the window's");
+        // Nor by another load of the round, which a restart is too.
+        rig.copier.set_round(plan(round.clone(), 1));
+        assert!(rig.copier.hold(1, &next, 2));
+        assert_eq!(rig.copier.gone(1), Some(4));
+        assert!(rig.released().is_empty(), "nothing was sent to the NAS");
+        assert!(round.iter().all(|i| !i.local.exists()));
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn a_person_who_presses_play_on_a_lost_episode_gets_that_one_back() {
+        let (rig, round) = deleted();
+        let next = round[1].local.to_string_lossy().into_owned();
+        assert!(rig.copier.hold(1, &next, 1));
+        rig.copier.download_again(1);
+        assert!(!rig.copier.hold(1, &next, 2));
+        rig.wait_until("the release", || rig.released() == vec![2]);
+        assert!(rig.direct.lock().unwrap()[0].is_some());
+        assert_eq!(rig.copier.gone(2), Some(2), "the others stay lost");
         rig.copier.stop();
     }
 
@@ -1449,7 +1547,10 @@ mod tests {
             source: PathBuf::new(),
             local: PathBuf::new(),
         };
-        let copier = Copier::new(Box::new(|_, _| {}));
+        let copier = Copier::new(
+            Box::new(|_, _| {}),
+            Downloads::open(tempfile::tempdir().unwrap().path().join("downloads")),
+        );
         copier.set_round(Plan {
             round: (0..round).map(item).collect(),
             ahead: (round..round + ahead).map(item).collect(),
@@ -1643,6 +1744,7 @@ mod tests {
                     released.lock().unwrap().push(load);
                 }
             }),
+            Downloads::open(rig._dir.path().join("downloads-down")),
             Box::new(move |_, _| match count.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(io::Error::from(io::ErrorKind::HostUnreachable)),
                 _ => Ok(FAST),
