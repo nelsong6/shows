@@ -15,14 +15,13 @@ pub const PLACE_CALLS: [&str; 3] = ["save_place", "set_round_playing", "save_rou
 
 /// The calls that change the library itself, or an order the service keeps.
 /// Offline mode has neither, so it refuses them.
-pub const HOME_ONLY: [&str; 10] = [
+pub const HOME_ONLY: [&str; 9] = [
     "advance_episodes",
     "create_show",
     "defer",
     "mark_episodes_watched",
     "mark_show_unwatched",
     "mark_show_watched",
-    "remove_round_entry",
     "remove_show",
     "rescan_episodes",
     "update_show",
@@ -113,7 +112,6 @@ pub fn answer(db: &Replica, name: &str, args: Value) -> Result<Value, String> {
         "save_place" => run(args, |(e, p, pos): (String, String, f64)| {
             db.save_place(&e, &p, pos)
         }),
-        "remove_round_entry" => run(args, |(e,): One| db.remove_round_entry(&e)),
         "show_history" => run(args, |(s,): One| db.show_history(&s)),
         "reveal" => run(args, |(s,): One| db.reveal(&s)),
         "stats" => run(args, |(p,): One| db.stats(&p)),

@@ -158,6 +158,8 @@ pub trait PlayerOps: Send + Sync {
     fn release_load(&self, load: u64, direct: Option<Direct>);
     /// Load the selected entry again, from its start.
     fn reload_current(&self);
+    /// The player stands on an entry it couldn't open: try it again.
+    fn retry_load(&self);
     /// Block until the queued round's playlist is exhausted (mpv goes idle /
     /// playlist-pos -> -1), or stop/shutdown. Detecting the boundary this way —
     /// not by counting end-file events — keeps in-round navigation (skip/prev)
@@ -181,18 +183,6 @@ pub struct RoundEntry {
     pub watched: bool,
 }
 
-/// The local watching cache: every playlist's folder sits directly in it.
-fn watching_base() -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("SHOWS_LOCAL_WATCHING_DIR") {
-        return dir.into();
-    }
-    if cfg!(windows) {
-        return r"d:\downloads\Watching".into();
-    }
-    std::path::Path::new(&std::env::var_os("HOME").unwrap_or_default())
-        .join(".cache/shows/Watching")
-}
-
 /// `playlist`'s folder in the watching cache. Each playlist's round is cached in
 /// its own folder, so loading one playlist's round never touches another's
 /// files, and switching back to a playlist finds its round still on disk.
@@ -214,8 +204,14 @@ fn playlist_cache_dir(base: &std::path::Path, playlist: &str) -> std::path::Path
     base.join(name)
 }
 
-pub fn get_local_path(playlist: &str, show_name: &str, relative_path: &str) -> std::path::PathBuf {
-    let mut path = playlist_cache_dir(&watching_base(), playlist);
+/// Where an episode's copy goes in the watching cache at `base`.
+fn local_path(
+    base: &std::path::Path,
+    playlist: &str,
+    show_name: &str,
+    relative_path: &str,
+) -> std::path::PathBuf {
+    let mut path = playlist_cache_dir(base, playlist);
     path.push(show_name);
     for part in relative_path.split(['\\', '/']) {
         if !part.is_empty() {
@@ -405,6 +401,18 @@ pub type OnStatus = Box<dyn Fn(&str, &str) + Send + Sync>;
 pub type OnDatabase = Box<dyn Fn() + Send + Sync>;
 pub type OnPlaylist = Box<dyn Fn(&str) + Send + Sync>;
 pub type OnWatched = Box<dyn Fn(&[String]) + Send + Sync>;
+pub type OnUnopened = Box<dyn Fn(Option<&Unopened>) + Send + Sync>;
+
+/// The episode playback stands on because its file couldn't be opened or
+/// played on (contract A2). Only a person moves playback past it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unopened {
+    pub episode_id: String,
+    pub show_name: String,
+    pub local_path: String,
+    pub source_path: String,
+    pub reason: String,
+}
 
 #[derive(Default)]
 pub struct Callbacks {
@@ -423,6 +431,9 @@ pub struct Callbacks {
     /// The loaded round's watched episodes changed: a mark here or on another
     /// computer, or a new round. Called with every watched episode's ID.
     pub on_watched: Option<OnWatched>,
+    /// Playback stopped on an episode that can't be opened, or (none) no
+    /// longer stands on one.
+    pub on_unopened: Option<OnUnopened>,
 }
 
 /// The file that loaded last and hasn't been left yet: the one a leave
@@ -441,7 +452,8 @@ struct Inner {
     pos: usize,
     deferred: HashSet<String>,
     playing: Option<RoundEntry>,
-    loaded_any: bool,
+    /// What playback stands on, unable to open it.
+    unopened: Option<Unopened>,
     /// The resume position this computer last wrote or read for an episode.
     /// [`Runner::save_resume`] writes only when playback here has moved from
     /// it, so an idle window never overwrites another computer's progress.
@@ -475,6 +487,8 @@ pub struct Runner {
     reloads: AtomicU64,
     stop: Arc<StopFlag>,
     cb: Callbacks,
+    /// The watching cache: every playlist's folder sits directly in it.
+    watching: std::path::PathBuf,
     inner: Mutex<Inner>,
     /// Keeps the loaded round's next episodes copied into the watching cache.
     copier: Arc<Copier>,
@@ -573,6 +587,11 @@ fn load_again(player: &dyn PlayerOps, return_to: &Mutex<Option<(String, f64)>>, 
 const HANDOVER_WAIT: Duration = Duration::from_millis(1500);
 
 impl Runner {
+    /// `watching` is the watching cache. The runner owns that folder: it
+    /// deletes whatever in it is no round's file or no playlist's folder. It is
+    /// always given, never worked out here, so nothing but the installed player
+    /// can come by the real one.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         replica: Arc<Replica>,
         pending: Arc<PendingWatches>,
@@ -580,6 +599,7 @@ impl Runner {
         player: Arc<dyn PlayerOps>,
         choice: Arc<PlaylistChoice>,
         stop: Arc<StopFlag>,
+        watching: std::path::PathBuf,
         mut cb: Callbacks,
     ) -> Runner {
         let releaser = player.clone();
@@ -604,12 +624,13 @@ impl Runner {
             reloads: AtomicU64::new(0),
             stop,
             cb,
+            watching,
             inner: Mutex::new(Inner {
                 round: None,
                 pos: 0,
                 deferred: HashSet::new(),
                 playing: None,
-                loaded_any: false,
+                unopened: None,
                 resume_seen: None,
                 visit: None,
                 watched: HashSet::new(),
@@ -1031,6 +1052,9 @@ impl Runner {
             return self.reload_round();
         }
         self.caught_up();
+        if self.opens_again() {
+            self.player.retry_load();
+        }
         self.player.set_pause(false);
         ControlOutcome::applied("playing", "playing")
     }
@@ -1248,18 +1272,7 @@ impl Runner {
             if self.reloads.load(Ordering::SeqCst) != reloads {
                 continue;
             }
-            let loaded_any = {
-                let mut inner = self.inner.lock().unwrap();
-                inner.round = None;
-                inner.loaded_any
-            };
-            if !loaded_any {
-                log::error!("round produced no playable media; waiting for another playlist");
-                if let Some(cb) = &self.cb.on_error {
-                    cb("no playable media — check that the show files are reachable");
-                }
-                self.wait_for_reload(reloads);
-            }
+            self.inner.lock().unwrap().round = None;
         }
     }
 
@@ -1277,8 +1290,8 @@ impl Runner {
                 .map(|e| e.episode_id.clone())
                 .collect();
             inner.playing = None;
-            inner.loaded_any = false;
         }
+        self.opens_again();
         self.watched_changed();
     }
 
@@ -1517,6 +1530,9 @@ impl Runner {
             self.player.skip();
             return ControlOutcome::noop("no_current_episode", "nothing is currently selected");
         };
+        if self.opens_again() {
+            return self.pass_unopened(&cur);
+        }
         let spot = self.spot().filter(|p| *p > 1.0);
         if let Err(e) = self.record_watched(&cur, spot) {
             return ControlOutcome::failed(
@@ -1528,6 +1544,24 @@ impl Runner {
         self.player.skip();
         let _ = self.apply_pending();
         ControlOutcome::applied("skipped", format!("skipped {}", cur.show_name))
+    }
+
+    /// Move past an episode that can't be opened. Nobody watched it, so it isn't
+    /// marked: this round is done with it, and the show's next pick stays the
+    /// same episode.
+    fn pass_unopened(&self, cur: &RoundEntry) -> ControlOutcome {
+        if let Err(e) =
+            self.replica
+                .update_round_entry_state(&cur.episode_id, "deferred", &cur.playlist)
+        {
+            log::warn!("passed entry's state not saved: {e}");
+        }
+        log::info!("{} ({}) passed unopened", cur.show_name, cur.episode_id);
+        self.player.skip();
+        ControlOutcome::applied(
+            "passed_unopened",
+            format!("moved past {}; it stays unwatched", cur.show_name),
+        )
     }
 
     /// Step back to the previous entry in the current round. Navigation only:
@@ -1548,6 +1582,10 @@ impl Runner {
         let at_first = matches!(&self.inner.lock().unwrap().visit, Some(v) if v.index == 0);
         if !at_first {
             self.leave_now(LeaveReason::Previous);
+        }
+        // On the first entry the step back does nothing, so it stands there still.
+        if self.inner.lock().unwrap().pos > 0 {
+            self.opens_again();
         }
         self.player.previous();
         ControlOutcome::applied("previous", "stepped back")
@@ -1621,6 +1659,7 @@ impl Runner {
             log::warn!("deferred entry state not saved: {e}");
         }
         self.leave_now(LeaveReason::Defer);
+        self.opens_again();
         self.player.skip();
         ControlOutcome::applied("deferred", format!("deferred {show_name}"))
     }
@@ -1633,6 +1672,7 @@ impl Runner {
         // The loaded round is mpv's playlist (M1), so this needs no database.
         let existing_pos = {
             let mut inner = self.inner.lock().unwrap();
+            let stood_on = inner.pos;
             let found = inner
                 .round
                 .as_ref()
@@ -1640,10 +1680,14 @@ impl Runner {
             if let Some(idx) = found {
                 inner.pos = idx;
             }
-            found
+            found.map(|idx| (idx, idx == stood_on))
         };
 
-        if let Some(idx) = existing_pos {
+        if let Some((idx, same)) = existing_pos {
+            if self.opens_again() && same {
+                self.player.retry_load();
+                return ControlOutcome::applied("trying_again", "trying to open it again");
+            }
             // Play Show on the show already playing leaves nothing.
             let elsewhere = matches!(&self.inner.lock().unwrap().visit, Some(v) if v.index != idx);
             if elsewhere {
@@ -1722,6 +1766,7 @@ impl Runner {
             log::info!("entry {pos} loaded as the window closed; not recorded as playing");
             return;
         }
+        self.opens_again();
         self.set_pos(pos);
         let Some(cur) = self.current() else {
             return;
@@ -1732,7 +1777,6 @@ impl Runner {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.playing = Some(cur.clone());
-            inner.loaded_any = true;
             let unrecorded = inner.visit.replace(Visit {
                 entry: cur.clone(),
                 index: pos,
@@ -1874,11 +1918,62 @@ impl Runner {
         self.copier.stop();
     }
 
-    /// mpv ended the playing file with an error, at `position`, the last
-    /// position it reported. A file that never loaded was never playing, so
-    /// its failure leaves nothing.
-    pub fn on_playback_error(&self, position: Option<f64>) {
+    /// Entry `pos` couldn't be opened, or stopped playing at `position` in an
+    /// error; `why` is mpv's word for it. The player stands on that entry, and
+    /// so does the round: it is the one playing entry (M3), unwatched, and
+    /// nothing after it plays until a person moves on or tries it again (A2).
+    pub fn on_playback_error(&self, pos: usize, position: Option<f64>, why: &str) {
+        if self.inner.lock().unwrap().closed {
+            return;
+        }
+        let was_playing = self.inner.lock().unwrap().visit.is_some();
         self.leave(LeaveReason::PlayerError, position, None);
+        self.set_pos(pos);
+        self.inner.lock().unwrap().playing = None;
+        let Some(cur) = self.current() else {
+            log::error!("entry {pos} can't be opened, and no round has it: {why}");
+            return;
+        };
+        if was_playing && let Some(at) = position.filter(|p| *p > 1.0) {
+            *self.return_to.lock().unwrap() = Some((cur.episode_id.clone(), at));
+        }
+        let source = crate::nas::local(&cur.nas_absolute_path);
+        let unopened = Unopened {
+            reason: self.copier.problem(pos).unwrap_or_else(|| why.to_string()),
+            episode_id: cur.episode_id.clone(),
+            show_name: cur.show_name.clone(),
+            local_path: cur.absolute_path.clone(),
+            source_path: source.to_string_lossy().into_owned(),
+        };
+        log::error!(
+            "playback stands on {} ({}), entry {pos}: {} (mpv: {why}); here: {}; NAS: {}",
+            cur.show_name,
+            cur.episode_id,
+            unopened.reason,
+            unopened.local_path,
+            unopened.source_path
+        );
+        self.inner.lock().unwrap().unopened = Some(unopened.clone());
+        if let Some(cb) = &self.cb.on_unopened {
+            cb(Some(&unopened));
+        }
+        if self.leads()
+            && let Err(e) = self
+                .replica
+                .set_round_playing(&cur.episode_id, &cur.playlist)
+        {
+            log::warn!("playing entry not saved: {e}");
+        }
+    }
+
+    /// Playback no longer stands on an episode it couldn't open. True when it
+    /// did until now.
+    fn opens_again(&self) -> bool {
+        let stood = self.inner.lock().unwrap().unopened.take().is_some();
+        if stood && let Some(cb) = &self.cb.on_unopened {
+            cb(None);
+        }
+        stood
     }
 
     /// Record leaving the loaded episode from a control, where the player
@@ -1969,9 +2064,14 @@ impl Runner {
                 continue;
             };
             let nas_absolute_path = crate::ordering::join_path(&show.root_path, &ep.relative_path);
-            let absolute_path = get_local_path(&show.playlist, &show.name, &ep.relative_path)
-                .to_string_lossy()
-                .into_owned();
+            let absolute_path = local_path(
+                &self.watching,
+                &show.playlist,
+                &show.name,
+                &ep.relative_path,
+            )
+            .to_string_lossy()
+            .into_owned();
 
             let entry = RoundEntry {
                 show_id: show.id.clone(),
@@ -2055,7 +2155,7 @@ impl Runner {
     // ── round build / advance (all local; sync is best-effort) ───────────
     fn fetch_round(&self, playlist: &str) -> DbResult<Vec<RoundEntry>> {
         let shows = self.replica.active_shows(playlist)?;
-        Ok(round_entries(&shows))
+        Ok(round_entries(&self.watching, &shows))
     }
 
     /// The round that will follow `round` in `playlist`, as far as it can be
@@ -2076,7 +2176,7 @@ impl Runner {
                 }
             }
         }
-        Ok(round_entries(&shows))
+        Ok(round_entries(&self.watching, &shows))
     }
 
     /// Durably note that `entry` was watched, left at `spot` seconds by a skip
@@ -2183,9 +2283,6 @@ impl Runner {
     /// next one to the copier. Nothing here waits for a copy: the copier settles
     /// where each episode's load opens from.
     fn load_cache(&self, playlist: &str, round: &[RoundEntry], pos: usize) {
-        if cfg!(test) {
-            return;
-        }
         let ahead = match self.project_next_round(playlist, round) {
             Ok(ahead) => ahead,
             Err(e) => {
@@ -2195,7 +2292,7 @@ impl Runner {
                 Vec::new()
             }
         };
-        let base_dir = watching_base();
+        let base_dir = self.watching.clone();
         let playlist_dir = playlist_cache_dir(&base_dir, playlist);
         let mut keep = std::collections::HashSet::new();
         for entry in round.iter().chain(&ahead) {
@@ -2303,7 +2400,7 @@ impl Runner {
 }
 
 /// The round `shows` give: each show's next episode, in round order (I1).
-fn round_entries(shows: &[engine::Show]) -> Vec<RoundEntry> {
+fn round_entries(watching: &std::path::Path, shows: &[engine::Show]) -> Vec<RoundEntry> {
     let ordered = engine::next_round(shows);
     let name_by: std::collections::HashMap<&str, &str> = shows
         .iter()
@@ -2344,7 +2441,7 @@ fn round_entries(shows: &[engine::Show]) -> Vec<RoundEntry> {
                 .copied()
                 .expect("playlist must exist")
                 .to_string();
-            let absolute_path = get_local_path(&playlist, &show_name, &relative_path)
+            let absolute_path = local_path(watching, &playlist, &show_name, &relative_path)
                 .to_string_lossy()
                 .into_owned();
             RoundEntry {
@@ -2393,7 +2490,10 @@ fn prune_unknown_playlists(base: &std::path::Path, playlists: &[String]) {
 fn prune_unused_files(dir: &std::path::Path, active_paths: &std::collections::HashSet<String>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(e) => {
+            log::warn!("could not look for old files in {dir:?}: {e}");
+            return;
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2409,7 +2509,9 @@ fn prune_unused_files(dir: &std::path::Path, active_paths: &std::collections::Ha
             let cmp_path = comparable_path_key(&path);
             if !active_paths.contains(&cmp_path) {
                 log::info!("Pruning old show file: {:?}", path);
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::warn!("could not prune {path:?}: {e}");
+                }
             }
         }
     }
@@ -2427,6 +2529,7 @@ mod tests {
         prevs: AtomicUsize,
         clears: AtomicUsize,
         reloads: AtomicUsize,
+        retries: AtomicUsize,
         time: Mutex<Option<f64>>,
         length: Mutex<Option<f64>>,
         seeked: Mutex<Option<f64>>,
@@ -2490,6 +2593,9 @@ mod tests {
         fn release_load(&self, _load: u64, _direct: Option<Direct>) {}
         fn reload_current(&self) {
             self.reloads.fetch_add(1, Ordering::SeqCst);
+        }
+        fn retry_load(&self) {
+            self.retries.fetch_add(1, Ordering::SeqCst);
         }
         fn set_playlist_pos(&self, idx: usize) {
             *self.playlist_pos.lock().unwrap() = Some(idx);
@@ -2558,8 +2664,16 @@ mod tests {
             player,
             Arc::new(PlaylistChoice::in_memory(Some(playlist))),
             stop,
+            watching(),
             cb,
         ))
+    }
+
+    /// A watching cache of a test's own.
+    fn watching() -> std::path::PathBuf {
+        static DIR: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+        DIR.path().join(uuid::Uuid::new_v4().to_string())
     }
 
     fn leave_log() -> Arc<LeaveLog> {
@@ -2785,18 +2899,14 @@ mod tests {
     }
 
     #[test]
-    fn local_path_mapping_matches_env_or_default() {
-        let show_name = "Dr. Katz";
-        let relative_path = "S01\\E01.mkv";
-
-        let path = get_local_path("nelson and corrina", show_name, relative_path);
-        assert!(
-            path.ends_with(
-                std::path::Path::new("nelson and corrina")
-                    .join("Dr. Katz")
-                    .join("S01")
-                    .join("E01.mkv")
-            )
+    fn an_episodes_copy_goes_in_its_playlists_folder_of_the_cache_given() {
+        let base = std::path::Path::new("cache");
+        assert_eq!(
+            local_path(base, "nelson and corrina", "Dr. Katz", "S01\\E01.mkv"),
+            base.join("nelson and corrina")
+                .join("Dr. Katz")
+                .join("S01")
+                .join("E01.mkv")
         );
     }
 
@@ -3318,35 +3428,120 @@ mod tests {
         assert!(ep.watched_at.is_none() && ep.position == 2);
     }
 
-    #[test]
-    fn round_with_no_playable_media_parks() {
-        let r = replica(&[show("s1", "nelson", &["a"]), show("s2", "nelson", &["b"])]);
-        let p = Arc::new(FakePlayer::default()); // no on_wait -> nothing opens
-        let stop = StopFlag::new();
-        let errors: Arc<Mutex<Vec<String>>> = Default::default();
-        let advances = Arc::new(AtomicUsize::new(0));
-        let (errs2, stop2, adv2) = (errors.clone(), stop.clone(), advances.clone());
+    type Standing = (
+        Arc<Replica>,
+        Arc<FakePlayer>,
+        Arc<Runner>,
+        Vec<RoundEntry>,
+        Arc<Mutex<Vec<Option<Unopened>>>>,
+    );
+
+    /// A round of two shows whose entry 0 can't be opened, and what the screen
+    /// was told of it.
+    fn standing() -> Standing {
+        let r = replica(&two_shows());
+        let p = Arc::new(FakePlayer::default());
+        let told: Arc<Mutex<Vec<Option<Unopened>>>> = Default::default();
+        let tell = told.clone();
         let cb = Callbacks {
-            on_advance: Some(Box::new(move |_res| {
-                adv2.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_error: Some(Box::new(move |e| {
-                errs2.lock().unwrap().push(e.to_string());
-                stop2.set();
-            })),
+            on_unopened: Some(Box::new(move |u| tell.lock().unwrap().push(u.cloned()))),
             ..Default::default()
         };
-        let run = runner(r.clone(), p, "nelson", stop, cb);
-        run.run_loop();
-        assert!(
-            errors
-                .lock()
-                .unwrap()
-                .first()
-                .is_some_and(|e| e.contains("no playable media"))
+        let run = runner(r.clone(), p.clone(), "nelson", StopFlag::new(), cb);
+        let (_, round, pos) = run.next_round_from_db().unwrap();
+        run.adopt_round(&round, pos);
+        run.on_playback_error(0, None, "loading failed");
+        (r, p, run, round, told)
+    }
+
+    fn state_of(r: &Replica, episode_id: &str) -> String {
+        let queue = r.get_round_queue().unwrap();
+        queue.into_iter().find(|e| e.0 == episode_id).unwrap().3
+    }
+
+    #[test]
+    fn an_episode_that_cant_be_opened_is_stood_on_and_said() {
+        let (r, p, run, round, told) = standing();
+        assert_eq!(p.skips.load(Ordering::SeqCst), 0);
+        assert_eq!(run.current().unwrap().episode_id, round[0].episode_id);
+        assert_eq!(state_of(&r, &round[0].episode_id), "playing");
+        let said = told.lock().unwrap().last().unwrap().clone().unwrap();
+        assert_eq!(said.show_name, round[0].show_name);
+        assert_eq!(said.reason, "loading failed");
+        assert!(watched(&r, &round[0].episode_id).is_none());
+        assert!(left(&r, &round[0].episode_id).is_empty(), "it never played");
+    }
+
+    #[test]
+    fn moving_past_an_unopened_episode_leaves_it_unwatched_and_ends_it_for_the_round() {
+        let (r, p, run, round, told) = standing();
+        assert_eq!(run.skip().status(), "passed_unopened");
+        assert_eq!(p.skips.load(Ordering::SeqCst), 1);
+        assert!(watched(&r, &round[0].episode_id).is_none());
+        assert_eq!(told.lock().unwrap().last(), Some(&None));
+        // The rest plays; the round is then over, and the next one offers the
+        // same episode again.
+        run.on_file_loaded(1);
+        run.on_natural_end();
+        r.update_round_entry_state(&round[1].episode_id, "watched", "nelson")
+            .unwrap();
+        let (_, next, pos) = run.next_round_from_db().unwrap();
+        assert_eq!(pos, 0);
+        assert!(next.iter().any(|e| e.episode_id == round[0].episode_id));
+        assert!(next.iter().all(|e| !e.watched));
+    }
+
+    #[test]
+    fn play_and_play_show_try_an_unopened_episode_again() {
+        let (_r, p, run, round, told) = standing();
+        assert!(run.play().ok());
+        assert_eq!(p.retries.load(Ordering::SeqCst), 1);
+        assert_eq!(told.lock().unwrap().last(), Some(&None));
+        run.on_playback_error(0, None, "loading failed");
+        assert!(run.play_show(&round[0].show_id).ok());
+        assert_eq!(p.retries.load(Ordering::SeqCst), 2);
+        // Once it opens, Play is only Play.
+        run.on_file_loaded(0);
+        run.play();
+        assert_eq!(p.retries.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_episode_that_breaks_off_goes_on_from_there_when_tried_again() {
+        let (r, p, run, round) = loaded(&two_shows());
+        run.on_playback_error(0, Some(88.0), "loading failed");
+        assert_eq!(
+            left(&r, &round[0].episode_id),
+            [(LeaveReason::PlayerError, Some(88.0))]
         );
-        assert_eq!(advances.load(Ordering::SeqCst), 0);
-        assert!(watched(&r, "a").is_none() && watched(&r, "b").is_none());
+        run.play();
+        run.on_file_loaded(0);
+        assert_eq!(*p.seeked.lock().unwrap(), Some(88.0));
+    }
+
+    #[test]
+    fn loading_a_round_touches_only_the_cache_it_was_given() {
+        // Dec 24: a guard meant to keep tests off the real cache held only in
+        // this crate's own tests, and the service's deleted it.
+        let r = replica(&[show("s1", "nelson", &["a"])]);
+        let cache = tempfile::tempdir().unwrap();
+        let old = cache.path().join("nelson").join("s1").join("old.mkv");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"x").unwrap();
+        let run = Runner::new(
+            r,
+            pending(),
+            leave_log(),
+            Arc::new(FakePlayer::default()),
+            Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
+            StopFlag::new(),
+            cache.path().to_path_buf(),
+            Callbacks::default(),
+        );
+        let (_, round, pos) = run.next_round_from_db().unwrap();
+        run.load_cache("nelson", &round, pos);
+        assert!(!old.exists(), "the cache given is the one pruned");
+        assert!(std::path::Path::new(&round[0].absolute_path).starts_with(cache.path()));
     }
 
     #[test]
@@ -3381,6 +3576,7 @@ mod tests {
             Arc::new(FakePlayer::default()),
             Arc::new(PlaylistChoice::in_memory(None)),
             StopFlag::new(),
+            watching(),
             Callbacks::default(),
         ));
         let (playlist, round, _) = run.next_round_from_db().unwrap();
@@ -4129,6 +4325,7 @@ mod tests {
             p.clone(),
             Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
             StopFlag::new(),
+            watching(),
             Callbacks::default(),
         );
         set_round(&run);
@@ -4316,6 +4513,7 @@ mod tests {
             p.clone(),
             Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
             stop.clone(),
+            watching(),
             cb,
         );
         if let Some(inbox) = inbox {
@@ -4681,19 +4879,6 @@ mod tests {
     }
 
     #[test]
-    fn a_player_error_leaves_a_playing_file_but_not_one_that_never_loaded() {
-        let (r, _p, run, round) = loaded(&two_shows());
-        run.on_playback_error(Some(88.0));
-        assert_eq!(
-            left(&r, &round[0].episode_id),
-            [(LeaveReason::PlayerError, Some(88.0))]
-        );
-        // The next entry fails to open: it was never playing.
-        run.on_playback_error(None);
-        assert!(left(&r, &round[1].episode_id).is_empty());
-    }
-
-    #[test]
     fn a_leave_during_an_outage_lands_when_the_nas_returns_with_its_time() {
         let nas = Nas::new();
         let r = nas.replica(&two_shows());
@@ -4760,6 +4945,7 @@ mod tests {
             Arc::new(FakePlayer::default()),
             Arc::new(PlaylistChoice::in_memory(Some("nelson"))),
             StopFlag::new(),
+            watching(),
             Callbacks::default(),
         );
         run.next_round_from_db().unwrap();

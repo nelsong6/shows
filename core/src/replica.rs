@@ -1507,39 +1507,6 @@ impl Replica {
         })
     }
 
-    pub fn remove_round_entry(&self, episode_id: &str) -> DbResult<Option<(String, String)>> {
-        if let Some(answer) = self.ask("remove_round_entry", (episode_id,)) {
-            return answer;
-        }
-        let now = now();
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let found: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT show_id, playlist FROM round_queue WHERE episode_id=?1",
-                    params![episode_id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            let Some((show_id, playlist)) = found else {
-                return Ok(None);
-            };
-            tx.execute(
-                "DELETE FROM round_queue WHERE episode_id=?1",
-                params![episode_id],
-            )?;
-            tx.execute(
-                "UPDATE round_queue SET updated_at=?1, dirty=0 WHERE playlist=?2",
-                params![now, playlist],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-                params![format!("queue_updated:{playlist}"), now],
-            )?;
-            tx.commit()?;
-            Ok(Some((show_id, playlist)))
-        })
-    }
     // ── dashboard payloads ───────────────────────────────────────────────
     /// Active shows for the dashboard sidebar (no episodes).
     pub fn overlay_shows(&self, playlist: &str) -> DbResult<Vec<Value>> {
@@ -2300,42 +2267,6 @@ mod tests {
         assert_eq!(pa["total"], 2);
         let pb = per.iter().find(|p| p["name"] == "B").unwrap();
         assert_eq!(pb["removed"], true);
-    }
-
-    #[test]
-    fn remove_round_entry_preserves_rest() {
-        let r = Replica::new(":memory:");
-        let entries = vec![
-            (
-                "ep1".to_string(),
-                "s1".to_string(),
-                0,
-                "pending".to_string(),
-            ),
-            (
-                "ep2".to_string(),
-                "s2".to_string(),
-                1,
-                "pending".to_string(),
-            ),
-        ];
-        r.save_round_queue("nelson", &entries, "2026-05-31T00:00:00Z")
-            .unwrap();
-
-        assert_eq!(
-            r.remove_round_entry("ep1").unwrap(),
-            Some(("s1".to_string(), "nelson".to_string()))
-        );
-
-        let q = r.get_round_queue().unwrap();
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].0, "ep2");
-        assert_eq!(q[0].6, 0);
-        assert_eq!(
-            r.remove_round_entry("ep2").unwrap(),
-            Some(("s2".to_string(), "nelson".to_string()))
-        );
-        assert!(r.get_round_queue().unwrap().is_empty());
     }
 
     fn queue_states(r: &Replica) -> Vec<(String, String)> {

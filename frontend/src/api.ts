@@ -157,8 +157,14 @@ export type Status = {
   file_sync?: FileSyncStatus;
   file_copy?: FileCopyStatus;
   alerts?: StatusAlert[];
-  error_kind?: 'round_unplayable' | string;
-  round_blocked?: boolean;
+  /** The episode playback stands on because its file can't be opened. */
+  unopened?: {
+    episode_id: string;
+    show_name: string;
+    reason: string;
+    local_path: string;
+    source_path: string;
+  } | null;
   window_maximized?: boolean;
   window_fullscreen?: boolean;
   window_on_top?: boolean;
@@ -354,10 +360,6 @@ export async function setAudio(aid: number | string): Promise<ControlResult> {
 }
 
 // Manual "check connectivity" / reconcile — push queued changes + pull.
-export async function removeRoundEntry(episodeId: string): Promise<ControlResult> {
-  return postControl('/round/remove-entry', {episode_id: episodeId});
-}
-
 export async function reloadRound(): Promise<ControlResult> {
   return postControl('/round/reload');
 }

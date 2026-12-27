@@ -98,7 +98,10 @@ pub fn scan_episodes(root_path: &str) -> Vec<String> {
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(_) => continue, // unreadable dir: skip, like os.walk's onerror default
+            Err(e) => {
+                log::warn!("could not look for episodes in {dir:?}: {e}");
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();

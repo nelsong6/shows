@@ -75,6 +75,7 @@ impl PlayerOps for Screen {
     fn set_playlist_pos(&self, _: usize) {}
     fn release_load(&self, _: u64, _: Option<shows_core::direct::Direct>) {}
     fn reload_current(&self) {}
+    fn retry_load(&self) {}
 }
 
 struct House {
@@ -166,6 +167,7 @@ impl House {
                 screen.clone(),
                 Arc::new(choice),
                 stop.clone(),
+                self.dir.path().join(format!("{name}-watching")),
                 Callbacks::default(),
             )
             .with_home(home.clone(), Kept::open(folder)),

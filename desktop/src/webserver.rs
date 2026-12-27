@@ -17,7 +17,7 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use shows_core::playlist::PlaylistChoice;
 use shows_core::remote_token::TokenChecker;
 use shows_core::replica::{DbError, Replica};
-use shows_core::runner::{ControlOutcome, Runner};
+use shows_core::runner::{ControlOutcome, Runner, Unopened};
 use shows_core::scan;
 
 use crate::player::Player;
@@ -146,10 +146,6 @@ impl StatusPatch {
         let mut fields = serde_json::Map::new();
         fields.insert("phase".into(), json!(phase.as_str()));
         fields.insert("message".into(), json!(message.into()));
-        if !matches!(phase, StatusPhase::Error) {
-            fields.insert("error_kind".into(), Value::Null);
-            fields.insert("round_blocked".into(), json!(false));
-        }
         StatusPatch { fields }
     }
 
@@ -222,14 +218,22 @@ impl StatusPatch {
         patch
     }
 
-    pub fn round_unplayable(message: impl Into<String>) -> StatusPatch {
-        let mut patch = StatusPatch::phase(StatusPhase::Error, message);
-        patch
-            .fields
-            .insert("error_kind".into(), json!("round_unplayable"));
-        patch.fields.insert("round_blocked".into(), json!(true));
-        patch.fields.insert("round_id".into(), Value::Null);
-        patch
+    /// The episode playback stands on because it can't be opened, or none.
+    pub fn unopened(episode: Option<&Unopened>) -> StatusPatch {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "unopened".into(),
+            episode.map_or(Value::Null, |e| {
+                json!({
+                    "episode_id": e.episode_id,
+                    "show_name": e.show_name,
+                    "reason": e.reason,
+                    "local_path": e.local_path,
+                    "source_path": e.source_path,
+                })
+            }),
+        );
+        StatusPatch { fields }
     }
 
     /// The copy in flight and the load waiting for one; each null when none.
@@ -343,8 +347,7 @@ impl ControlServer {
         status.insert("round".into(), json!([]));
         status.insert("round_pos".into(), json!(0));
         status.insert("round_id".into(), json!(null));
-        status.insert("error_kind".into(), Value::Null);
-        status.insert("round_blocked".into(), json!(false));
+        status.insert("unopened".into(), Value::Null);
         status.insert("window_maximized".into(), json!(false));
         status.insert("window_fullscreen".into(), json!(false));
         status.insert("window_on_top".into(), json!(false));
@@ -679,43 +682,6 @@ impl ControlServer {
             }
             "/defer" => {
                 self.respond_runner_outcome(request, |r| r.defer());
-            }
-            "/round/remove-entry" => {
-                let b = read_body(&mut request);
-                let Some(episode_id) = b.get("episode_id").and_then(Value::as_str) else {
-                    return respond_json(
-                        request,
-                        400,
-                        &json!({
-                            "ok": false,
-                            "status": "missing_episode_id",
-                            "message": "episode_id is required",
-                        }),
-                    );
-                };
-                let Some((_show_id, playlist)) =
-                    from_database!(request, self.replica.remove_round_entry(episode_id))
-                else {
-                    return respond_json(
-                        request,
-                        404,
-                        &json!({
-                            "ok": false,
-                            "status": "round_entry_not_found",
-                            "message": format!("episode {episode_id} is not in the current round"),
-                        }),
-                    );
-                };
-                self.notify_database_change();
-                respond_json(
-                    request,
-                    200,
-                    &json!({
-                        "ok": true,
-                        "status": "round_entry_removed",
-                        "message": format!("removed one {playlist} round entry; reload the round to apply it"),
-                    }),
-                );
             }
             "/playlist" => {
                 let b = read_body(&mut request);
@@ -1750,10 +1716,15 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
             "detail": error,
         }));
     }
-    let round_unplayable = status
-        .get("error_kind")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind == "round_unplayable");
+    if let Some(unopened) = status.get("unopened").and_then(Value::as_object) {
+        let text = |key: &str| unopened.get(key).and_then(Value::as_str).unwrap_or("");
+        alerts.push(json!({
+            "level": "danger",
+            "title": format!("{} won't open", text("show_name")),
+            "message": format!("{}. Playback waits here: Play tries it again, Skip moves on and leaves it unwatched.", text("reason")),
+            "detail": format!("{}\n{}", text("local_path"), text("source_path")),
+        }));
+    }
     if let Some(file_sync) = status.get("file_sync").and_then(Value::as_object)
         && file_sync
             .get("incomplete")
@@ -1791,18 +1762,6 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
         } else {
             detail_parts.join("\n")
         };
-        if round_unplayable {
-            alerts.push(json!({
-                "level": "danger",
-                "title": "Round has no playable media",
-                "message": status
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("No files in this round could be opened."),
-                "detail": detail,
-            }));
-            return Value::Array(alerts);
-        }
         alerts.push(json!({
             "level": "warning",
             "title": "Some episodes can't be copied",
@@ -2269,8 +2228,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         assert!(value["round"].is_array());
         assert_eq!(value["round_pos"], 0);
         assert!(value["round_id"].is_null());
-        assert!(value["error_kind"].is_null());
-        assert_eq!(value["round_blocked"], false);
+        assert!(value["unopened"].is_null());
         assert_eq!(value["window_maximized"], false);
         assert_eq!(value["window_fullscreen"], false);
         assert_eq!(value["window_on_top"], false);
@@ -2307,16 +2265,6 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         let idle = Value::Object(StatusPatch::file_copy(None, None).fields);
         assert!(idle["file_copy"]["copying"].is_null());
         assert!(idle["file_copy"]["waiting"].is_null());
-    }
-
-    #[test]
-    fn non_error_phase_patch_clears_blocked_round_state() {
-        let patch = StatusPatch::phase(StatusPhase::Fetching, "loading round");
-        let value = Value::Object(patch.fields);
-
-        assert_eq!(value["phase"], "fetching");
-        assert!(value["error_kind"].is_null());
-        assert_eq!(value["round_blocked"], false);
     }
 
     #[test]
@@ -2443,37 +2391,107 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
     }
 
     #[test]
-    fn status_alerts_promote_unplayable_round_file_sync() {
-        let mut status = serde_json::Map::new();
-        status.insert("error_kind".into(), json!("round_unplayable"));
-        status.insert(
-            "message".into(),
-            json!("no playable media - check that the show files are reachable"),
-        );
-        status.insert(
-            "file_sync".into(),
-            json!({
-                "incomplete": true,
-                "summary": "1 missing",
-                "problems": [{
-                    "show_name": "Example",
-                    "source_path": "S:\\missing.mkv",
-                    "local_path": "D:\\Downloads\\Watching\\Example\\missing.mkv",
-                    "reason": "It isn't on the NAS"
-                }]
-            }),
-        );
+    fn an_episode_that_wont_open_reaches_the_screen_and_stays_until_a_person_skips_it() {
+        // From mpv itself to the alert: what Dec 24 lacked at every step.
+        let dir = tempfile::tempdir().unwrap();
+        let library = Arc::new(Replica::new(":memory:"));
+        for show in ["One", "Two"] {
+            let root = dir.path().join(show);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("e.mkv"), "no video at all").unwrap();
+            library
+                .create_show("p", show, root.to_str().unwrap(), &["e.mkv".to_string()])
+                .unwrap();
+        }
+        let choice = Arc::new(PlaylistChoice::in_memory(Some("p")));
+        let server = ControlServer::new(library.clone(), choice.clone());
+        let player = crate::player::tests::headless();
+        let stop = shows_core::runner::StopFlag::new();
+        let runner = Arc::new(Runner::new(
+            library.clone(),
+            Arc::new(shows_core::pending::PendingWatches::for_database(
+                dir.path(),
+                "db",
+            )),
+            Arc::new(shows_core::leaves::LeaveLog::for_database(
+                dir.path(),
+                "db",
+                "PC",
+            )),
+            player.clone(),
+            choice,
+            stop.clone(),
+            dir.path().join("watching"),
+            shows_core::runner::Callbacks {
+                on_unopened: Some(crate::say_unopened(server.clone())),
+                ..Default::default()
+            },
+        ));
+        crate::connect_player(&player, &runner);
+        server.set_runner(runner.clone());
+        let looping = {
+            let runner = runner.clone();
+            std::thread::spawn(move || runner.run())
+        };
+        let shown = |other_than: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let status = server.status.lock().unwrap().clone();
+                let title = status_alerts(&status)[0]["title"]
+                    .as_str()
+                    .map(str::to_string);
+                if let Some(title) = title.filter(|t| t.ends_with("won't open") && t != other_than)
+                {
+                    return title;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the screen never said so"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = shown("");
+        assert_eq!(runner.skip().status(), "passed_unopened");
+        let second = shown(&first);
+        assert_ne!(first, second);
+        for show in library.active_shows("p").unwrap() {
+            assert!(show.episodes[0].watched_at.is_none());
+        }
+        stop.set();
+        looping.join().unwrap();
+    }
 
+    fn wont_open() -> Unopened {
+        Unopened {
+            episode_id: "e1".into(),
+            show_name: "Narcos".into(),
+            local_path: "/cache/e1.mkv".into(),
+            source_path: "/nas/e1.mkv".into(),
+            reason: "It isn't on the NAS".into(),
+        }
+    }
+
+    #[test]
+    fn an_unopened_episode_is_an_alert_until_it_is_left() {
+        let mut status = StatusPatch::unopened(Some(&wont_open())).fields;
         let alerts = status_alerts(&status);
         assert_eq!(alerts[0]["level"], "danger");
-        assert_eq!(alerts[0]["title"], "Round has no playable media");
+        assert_eq!(alerts[0]["title"], "Narcos won't open");
+        assert!(
+            alerts[0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("It isn't on the NAS")
+        );
         assert!(
             alerts[0]["detail"]
                 .as_str()
                 .unwrap()
-                .contains("S:\\missing.mkv")
+                .contains("/nas/e1.mkv")
         );
-        assert_eq!(alerts.as_array().unwrap().len(), 1);
+        status.extend(StatusPatch::unopened(None).fields);
+        assert_eq!(status_alerts(&status).as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -2497,20 +2515,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         assert_eq!(value["round_pos"], 0);
         assert_eq!(value["round_id"], 3);
         assert_eq!(value["round"][0]["show_id"], "s1");
-        assert_eq!(value["round_blocked"], false);
-        assert!(value["error_kind"].is_null());
-    }
-
-    #[test]
-    fn status_patch_round_unplayable_marks_blocked_round() {
-        let patch = StatusPatch::round_unplayable("no playable media");
-        let value = Value::Object(patch.fields);
-
-        assert_eq!(value["phase"], "error");
-        assert_eq!(value["message"], "no playable media");
-        assert_eq!(value["error_kind"], "round_unplayable");
-        assert_eq!(value["round_blocked"], true);
-        assert!(value["round_id"].is_null());
+        assert!(value["unopened"].is_null());
     }
 
     #[test]

@@ -23,7 +23,7 @@ uint32(first 4 hex chars of SHA-256(UTF-8(root_path + "\" + relative_path)))
 
 Ties (vanishingly rare with a 32-bit key over ~40 shows) break by ascending `episode_id`.
 
-This is the same hash function `play_ordered_show.ps1` used in the legacy PowerShell (`shows/ordering.py` reproduces it bit-for-bit). The order is a pure function of the current unwatched set, so two calls against the same replica state are byte-identical — advances change that state per-episode (see A1).
+This is the same hash function `play_ordered_show.ps1` used in the legacy PowerShell (`core/src/ordering.rs` reproduces it bit-for-bit). The order is a pure function of the current unwatched set, so two calls against the same replica state are byte-identical — advances change that state per-episode (see A1).
 
 ### I2. Advance is atomic per call
 
@@ -44,7 +44,7 @@ Advancing an already-watched `(show_id, episode_id)` is a no-op for that entry �
 
 ### I5. New episodes appended to an active show appear in the next round
 
-Appending episodes — `replica.add_episodes`, or a folder rescan via `shows/scan.py` — gives each new episode `position = max(position) + 1`. Since the round picks the lowest-`position` episode with `watched_at IS NULL`, newly-appended episodes only become "next" after all earlier-position unwatched episodes are watched. New episodes never jump the queue.
+Appending episodes — `replica.add_episodes`, or a folder rescan via `core/src/scan.rs` — gives each new episode `position = max(position) + 1`. Since the round picks the lowest-`position` episode with `watched_at IS NULL`, newly-appended episodes only become "next" after all earlier-position unwatched episodes are watched. New episodes never jump the queue.
 
 A show's bonus material is not episodes. The scan (`scan::scan_episodes`) skips extras folders by Jellyfin's names (Behind the Scenes, Clips, Deleted Scenes, Extras, Featurettes, Interviews, Other, Sample, Samples, Scenes, Shorts, Trailers) and Specials, and a rescan removes episodes already stored from such a folder, with their round entries. Their watch history stays.
 
@@ -64,7 +64,7 @@ One episode per active show per round. This is structural, not a soft limit — 
 
 An advance need not cover the *entire* round — a single `(show_id, episode_id)` is valid, and each entry is marked watched independently (the count reflects only the newly-watched, per I3). Advancing one entry is the **per-episode skip**: "I'm done with this one, move that show forward now," without waiting for the rest of the round. On the desktop this is the `n` control (`runner.skip`), which records the current episode as watched and then jumps mpv forward; the jump never happens with the mark unrecorded. (Natural advance — A1 — is the same one-entry operation, triggered by an episode's EOF rather than by the user.)
 
-The skip marks the episode **watched** (a `watch_history` row is written; the show offers its next-lowest-position unwatched episode next). To move past an episode *without* counting it watched, use defer (below).
+The skip marks the episode **watched** (a `watch_history` row is written; the show offers its next-lowest-position unwatched episode next). To move past an episode *without* counting it watched, use defer (below). On an episode that won't open (A2) nothing was watched, so the skip marks nothing: the entry becomes `"deferred"`, this round is done with it, and the next round offers the same episode again.
 
 A skip keeps the episode's spot: the playback position it was pressed at becomes the episode's `resume_pos`, so going back to it (previous, or Play Show on its show) carries on from there rather than from the start (P2). The spot travels in the watched mark itself (`PendingWatch.resume_pos`), so it lands with the mark, in the same transaction, during an outage too (O2). A skip in the first second records no spot, and the episode replays from the start.
 
@@ -126,10 +126,10 @@ open the database: it plays from a read-only snapshot
 Playback reads an episode from the local watching cache (`D:\Downloads\Watching\<playlist>`) when it is there, and from the NAS while it isn't. It never waits for a whole round to copy, and waits for an episode's own copy only when the NAS can't be played from.
 
 - **C1. A load opens at once from wherever the episode can be played.** The player holds each episode's load (mpv's `on_load` hook) only while that is settled, on a thread of the load's own, so it waits on no copy:
-  - Whole in the cache: the copy here. Its size is checked against the NAS's for at most a second.
+  - Whole in the cache: the copy here. Its size is checked against the NAS's for at most a second. That it was there earlier counts for nothing: the disk is looked at again at every load, and for the window's files whenever playback moves, so a copy deleted or cut short since is copied again and the episode plays from the NAS meanwhile.
   - Not whole, and the NAS fast enough: the NAS's file, at once. No "Copying" card shows.
   - Not whole, and the link too slow: the load waits for its copy, as the card says. "Fast enough" is measured by reading up to 4 MB for up to a second, and means the whole file could be delivered in 10 minutes (over twice an average 22-minute episode's rate, over four times a 45-minute one's), capped at 16 MB/s, the most any video needs. The 13 MB/s once measured away from home is enough for any episode up to about 7.8 GB.
-  - Not on the NAS though it answers: let go at once, and it fails to open as before.
+  - Not on the NAS though it answers: let go at once, and playback stops on it, saying so (A2).
 - **C2. The copier works ahead in play order.** A background copier copies, in order: the episode a load is waiting on, then the window (the episode playing and the four after it, in list order), then only checks the rest of the round, so the overlay can show which are here. Near the round's end the window carries on into the next round (SHOWS-38), so the round's end plays from here too. The next round is projected when a round loads, from the library with every entry of the loaded round counted watched; it is only a copy target, never saved, so a projection a defer or a library change makes wrong costs a copy and nothing else, and the real next round is still computed when this one ends. Its files are kept when the cache is pruned. A copy goes on only while its episode is wanted: the one a load waits on, or in the window while no load waits on another. Playback moving past it, a load waiting on another episode, or another round loading stops it at its next 4 MB chunk, its `.partial` kept; an episode playback has passed gets no priority at all and is never deleted for it (Nelson, 2026-12-05: "skipping shouldn't mean you have to wait if the user has indicated they aren't going to watch it"; kb `shows-skip-never-waits-on-passed-copy`). A window copy stopped for a waiting load carries on from its `.partial` once that load has its file.
 - **C3. A file under its own name is whole.** A copy goes to `<file>.partial` and is renamed into place when complete; a cut-short copy carries on from where it stopped. A cached file whose size differs from the NAS's is copied again; with the NAS away, any cached file plays.
 - **C4. Navigation never waits on a copy, or a NAS, it has left.** A read the NAS never answers ends the moment playback leaves its episode. Skip, previous, Play Show and a new round let a held load go as soon as mpv is asked for another entry; mpv then abandons that load without an error, and the copier is told in the same step, so nothing waits on it and its copy stops (C2). A load is handed to the copier and dropped under one lock, so navigation can never drop a load the copier is about to be told of.
@@ -140,6 +140,8 @@ Playback reads an episode from the local watching cache (`D:\Downloads\Watching\
 - **C9. A NAS that goes away is never the end of an episode.** Reading goes on through what was copied, then stands still and asks again every second, so the episode is never cut short and marked watched (A1). It carries on by itself when the NAS answers.
 - **C10. Playback that can't keep up goes back to waiting.** Once playback from the NAS has stood still for 5 seconds in all, opening it included, the episode is loaded again and waits for its copy, then goes on from the same spot; it plays from the NAS again only after another entry has been loaded. That is not leaving the episode: it stays the playing entry at that spot, and no leave is recorded (LV1).
 - **C11. An episode has one name.** Wherever its bytes come from, mpv's playlist, its `path` and the status feed carry the episode's path in the cache, so its resume position, watched mark, tracks and pruning never depend on where it is played from. Only `stream-open-filename` differs, for that one opening.
+
+- **C12. The cache folder is given, never found.** The runner deletes files in its cache folder, so `Runner::new` takes the folder as an argument and `core` has no default for it; only the installed player (`desktop/src/main.rs`) names the real one. Every removal that fails is logged.
 
 ### Database outages
 
@@ -204,7 +206,7 @@ Invariants:
 
 - **M1. Round queue contents are immutable once decided.** The list of shows and episodes in a round, along with their relative play positions, is fixed at the start of the round. Clicking "Play Show" never prepends, inserts, or restructures the database queue. Nor does the library changing while a round is in progress: a show added or brought back, episodes added by a rescan, and new files in a kept show's folder (K2) all wait for the next round, which is drawn only once the saved round has no entry left to play (`runner.next_round_from_db`). A round in progress only ever loses entries: a show moved to another playlist (L5), or an episode removed as an extra (I5). Enforced by `library_changes_during_a_round_wait_for_the_next_round`.
 - **M2. Manual play is pure navigation.** Selecting a show to play simply moves the player's active playlist position directly to the show's stable index in the player (`playlist-pos`).
-- **M3. One entry is playing.** A round has at most one `"playing"` entry per playlist: the episode whose file loaded last, however playback got there (natural advance, skip, previous, defer or Play Show). A file that loads after the window has started closing is never it: closing stops every write of where playback is first, so a player shutting down can't move `"playing"` off an unfinished episode (SHOWS-38: on Dec 2 it moved off one as two computers closed for an update, and the round left the episode unwatched). A file load moves `"playing"` to its entry in one transaction, and each save of the place while playing keeps it there (see Failure modes). The entry a load marks is the one mpv reports at the load: its `playlist-pos` notification arrives only once mpv's event queue drains, so after a slow end of file it still names the finished entry; the entry it leaves returns to `"watched"` if its episode is watched, otherwise `"pending"`. A partial unique index on `round_queue` enforces it. Startup opens paused at the `"playing"` entry (the first and only load, C7) and its resume position, waiting for play, even when that episode is already watched, and falls back to the first `"pending"` entry. Watched status itself is untouched by navigation.
+- **M3. One entry is playing.** A round has at most one `"playing"` entry per playlist: the episode whose file loaded last, however playback got there (natural advance, skip, previous, defer or Play Show). A file that loads after the window has started closing is never it: closing stops every write of where playback is first, so a player shutting down can't move `"playing"` off an unfinished episode (SHOWS-38: on Dec 2 it moved off one as two computers closed for an update, and the round left the episode unwatched). A file load moves `"playing"` to its entry in one transaction, and each save of the place while playing keeps it there (see Failure modes). The entry a load marks is the one mpv reports at the load: its `playlist-pos` notification arrives only once mpv's event queue drains, so after a slow end of file it still names the finished entry; the entry it leaves returns to `"watched"` if its episode is watched, otherwise `"pending"`. A partial unique index on `round_queue` enforces it. Startup opens paused at the `"playing"` entry (the first and only load, C7) and its resume position, waiting for play, even when that episode is already watched, and falls back to the first `"pending"` entry. An episode that won't open (A2) is the `"playing"` entry too while playback stands on it, so a restart comes back to it. Watched status itself is untouched by navigation.
 
 ## Playlists
 
@@ -215,7 +217,7 @@ Invariants:
 - **L1. Each playlist keeps its own round.** Starting a round replaces only that playlist's `round_queue` rows (`replica.save_round_queue`), so switching away and back resumes at the `"playing"` entry by M3. The same save drops any entry whose show has since moved to another playlist or left the library.
 - **L2. A switch saves before it moves.** The choice is written before playback changes, and the current episode's resume position is saved; a choice that can't be written changes nothing and reports why. Only a playlist holding a show can be chosen, so selecting needs the database (O6).
 - **L3. A switch reloads at once.** The loaded round is interrupted and the next round is read for the new playlist, as `/round/reload` does. Nothing is marked watched.
-- **L4. Nothing to play waits for a switch.** A drained playlist, a round that can't be read, and a round with no playable media wait for another playlist to be chosen or a catch-up, not for a restart.
+- **L4. Nothing to play waits for a switch.** A drained playlist, and a round that can't be read wait for another playlist to be chosen or a catch-up, not for a restart.
 - **L5. A moved show leaves its old round.** A round being loaded skips entries whose show is no longer in that playlist.
 
 ## Leaves: where playback left each episode
@@ -321,10 +323,10 @@ Consequence: closing the app partway through a round keeps precisely the episode
 
 An episode advances **only** on a natural end (A1) or an explicit skip (I7). Every other way a file can end leaves it unwatched — a non-watch is never recorded as a watch:
 
-- **Load failure** (`end-file` reason `ERROR`): a file that can't be opened is passed over, never marked watched. If *nothing* in a round opens, the runner treats it as "media unreachable" — it surfaces an error and waits for another playlist (L4) rather than re-queuing the same unplayable round (which would spin and, before this rule, error-stormed entire rounds into a falsely-watched state).
+- **Load failure** (`end-file` reason `ERROR`): playback stops on an episode whose file can't be opened, or that breaks off in an error. It is never marked watched, and nothing after it plays, at a round's last entry too. The screen names the show, says why and what to press, and stays until playback leaves the episode; the log has the reason, both paths and mpv's own errors. Only a person moves it: Play, or Play Show on that show, tries it again (from where it broke off, if it had played); skip moves on and leaves it unwatched (I7); previous, Play Show on another show and defer work as ever. Nothing is tried again by itself. mpv would go to the next entry, so the player sends it back and holds the load (`player.stand_on_failed`). A NAS that is away is not this: that load waits (C5, C9). On 2026-12-24 four episodes whose copies had been deleted were passed over in under a second, unseen.
 - **Defer** (D1–D3) and **closing mid-episode**: the forced or early end isn't an `EOF`, so the episode stays the show's next pick (defer also bumps its position to the back of the queue).
 
-This is the invariant the user's model turns on ("if I finished the Simpsons but missed Malcolm, don't make me re-watch the Simpsons, and don't skip Malcolm"). Mechanism: `shows/player.py` keys the advance callback on the `EOF` reason; `shows/runner.py` advances the now-playing entry on that callback. Locked by `desktop-qt/tests/test_runner.py`.
+This is the invariant the user's model turns on ("if I finished the Simpsons but missed Malcolm, don't make me re-watch the Simpsons, and don't skip Malcolm"). Mechanism: `desktop/src/player.rs` reports a natural end only on the `EOF` reason, and `runner.on_natural_end` advances the playing entry. Locked by `playback_stands_on_a_file_that_wont_open_and_only_a_person_moves_it` against the real mpv, and `an_episode_that_wont_open_reaches_the_screen_and_stays_until_a_person_skips_it` from mpv to the alert.
 
 ## Out of scope (today)
 
@@ -334,13 +336,4 @@ Adding anything here is a contract amendment — write a new section above first
 
 ## Observability
 
-**Server** (`internal/api/metrics.go`) — the dumb origin only sees sync traffic now; the round/advance/defer counters left with the server-side round engine.
-
-| Metric | Type | What |
-| --- | --- | --- |
-| `shows_request_duration_seconds` | histogram | HTTP request duration, per `(method, path, status)`. |
-| `shows_synced_records_total` | counter | Cumulative records (shows + episodes + history) accepted via `/sync`. |
-
-The PodMonitor at `k8s/templates/podmonitor.yaml` exposes these to the kube-prometheus-stack.
-
-**Desktop** — the engine's live state is the control server's `GET /status/stream` Server-Sent Events feed (current round, now-playing/up-next, playback, and sync online/pending), with `GET /status` retained as an on-demand snapshot and `/health` + `/shows` for explicit reads. The overlay's normal live path is event-driven from runner/window/mpv/sync notifications, not browser polling. Logs go to stdout. See `desktop/src/webserver.rs`.
+**Desktop** — the engine's live state is the control server's `GET /status/stream` Server-Sent Events feed (current round, now-playing/up-next, playback, and sync online/pending), with `GET /status` retained as an on-demand snapshot and `/health` + `/shows` for explicit reads. The overlay's normal live path is event-driven from runner/window/mpv/sync notifications, not browser polling. See `desktop/src/webserver.rs`.

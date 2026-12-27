@@ -76,8 +76,10 @@ pub struct Plan {
 enum FileState {
     /// Not checked yet.
     Unknown,
-    /// Whole on disk.
-    Ready,
+    /// Whole on disk when last looked at, with this many bytes. Anything can
+    /// delete a cached file, so this is never taken as so when a file is about
+    /// to be opened: see [`State::recheck`].
+    Ready(u64),
     /// On the NAS, not (wholly) on disk.
     Absent,
     /// Being copied now.
@@ -150,7 +152,8 @@ struct Playing {
 
 /// Where a load is to be opened from.
 enum Verdict {
-    Local,
+    /// The copy here, of this many bytes.
+    Local(u64),
     Direct(Direct),
     /// The link is too slow: wait for the copy.
     Copy,
@@ -183,6 +186,35 @@ struct State {
     changed: bool,
 }
 
+impl State {
+    /// Look again at what was found on disk: entry `index`, about to be
+    /// opened, and the window's. A file gone or cut short since is copied again.
+    fn recheck(&mut self, index: usize) {
+        let mut look: Vec<usize> = window(self).collect();
+        look.push(index);
+        for i in look {
+            if let FileState::Ready(bytes) = self.states[i]
+                && whole_here(&self.round[i].local) != Some(bytes)
+            {
+                log::warn!(
+                    "the copy of {} is gone from this PC or was changed: {:?}",
+                    self.round[i].show_name,
+                    self.round[i].local
+                );
+                self.states[i] = FileState::Unknown;
+            }
+        }
+    }
+}
+
+/// The size of the file at `local`, if there is one with anything in it.
+fn whole_here(local: &Path) -> Option<u64> {
+    fs::metadata(local)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 0)
+        .map(|m| m.len())
+}
+
 pub struct Copier {
     state: Mutex<State>,
     cv: Condvar,
@@ -199,6 +231,7 @@ pub struct Copier {
 enum Fetched {
     Ready {
         copied: bool,
+        bytes: u64,
     },
     Absent,
     Missing(String),
@@ -293,8 +326,8 @@ impl Copier {
 
     /// The player is about to load round entry `index`, the file at `path`,
     /// and holds the load numbered `load`. True when it may open now: the file
-    /// is known whole on disk, isn't the round's, or is missing from the NAS
-    /// (the load then fails as it would have). Otherwise the load goes through
+    /// is whole on disk, looked at now, or isn't the round's. Otherwise the
+    /// load goes through
     /// [`Release`] once it is settled where to open it from
     /// ([`Copier::settle`]), or is forgotten on [`Copier::abandon`].
     ///
@@ -314,9 +347,9 @@ impl Copier {
             match s.round.get(index) {
                 Some(item) if index < s.round_len && item.local == Path::new(path) => {
                     s.pos = index;
+                    s.recheck(index);
                     match s.states[index] {
-                        FileState::Ready => (true, "on disk"),
-                        FileState::Missing(_) => (true, "not on the NAS"),
+                        FileState::Ready(_) => (true, "on disk"),
                         _ => {
                             let settle = s.too_slow.is_none();
                             s.held = Some(Held {
@@ -372,8 +405,8 @@ impl Copier {
             }
             let index = s.held.as_ref().map(|h| h.index).unwrap_or_default();
             let open = match verdict {
-                Verdict::Local => {
-                    s.states[index] = FileState::Ready;
+                Verdict::Local(bytes) => {
+                    s.states[index] = FileState::Ready(bytes);
                     log::info!("load {load}: plays the copy here");
                     None
                 }
@@ -437,10 +470,7 @@ impl Copier {
 
     /// Where `item`'s file is best opened from now.
     fn judge(self: &Arc<Self>, item: &CopyItem) -> Verdict {
-        let here = fs::metadata(&item.local)
-            .ok()
-            .filter(|m| m.is_file() && m.len() > 0)
-            .map(|m| m.len());
+        let here = whole_here(&item.local);
         let (answer, answers) = std::sync::mpsc::channel();
         let (copier, source) = (self.clone(), item.source.clone());
         std::thread::Builder::new()
@@ -465,12 +495,12 @@ impl Copier {
             Verdict::Failed(format!("This PC can't read it from the NAS: {}", plain(e)))
         };
         let silent = || Verdict::Failed("The NAS isn't answering".into());
-        let size = match answers.recv_timeout(wait) {
-            Ok(Look::Size(Ok(size))) if here != Some(size) => size,
+        let size = match (answers.recv_timeout(wait), here) {
+            (Ok(Look::Size(Ok(size))), here) if here != Some(size) => size,
             // The NAS is away, or agrees: what was copied before plays.
-            _ if here.is_some() => return Verdict::Local,
-            Ok(Look::Size(Err((_, true)))) => return Verdict::Missing(NOT_THERE.into()),
-            Ok(Look::Size(Err((e, false)))) => return cant_read(&e),
+            (_, Some(here)) => return Verdict::Local(here),
+            (Ok(Look::Size(Err((_, true)))), None) => return Verdict::Missing(NOT_THERE.into()),
+            (Ok(Look::Size(Err((e, false)))), None) => return cant_read(&e),
             _ => return silent(),
         };
         if size == 0 {
@@ -555,6 +585,14 @@ impl Copier {
         self.cv.notify_all();
     }
 
+    /// What is known to be wrong with entry `index`'s file, in words.
+    pub fn problem(&self, index: usize) -> Option<String> {
+        match self.state.lock().unwrap().states.get(index)? {
+            FileState::Missing(reason) | FileState::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
     /// The player dropped the held load numbered `load`: playback moved on
     /// before it opened, so it is no longer waited on.
     pub fn abandon(&self, load: u64) {
@@ -621,11 +659,11 @@ impl Copier {
                     None
                 } else {
                     s.states[index] = match fetched {
-                        Fetched::Ready { copied } => {
+                        Fetched::Ready { copied, bytes } => {
                             if copied {
                                 s.copied += 1;
                             }
-                            FileState::Ready
+                            FileState::Ready(bytes)
                         }
                         Fetched::Absent | Fetched::Unwanted => FileState::Absent,
                         Fetched::Missing(reason) => FileState::Missing(reason),
@@ -639,7 +677,7 @@ impl Copier {
                         Fetched::Stopped => unreachable!("returned above"),
                     };
                     let settled =
-                        matches!(s.states[index], FileState::Ready | FileState::Missing(_));
+                        matches!(s.states[index], FileState::Ready(_) | FileState::Missing(_));
                     match &s.held {
                         Some(held) if held.index == index && settled => {
                             s.held.take().map(|held| held.hook)
@@ -658,16 +696,16 @@ impl Copier {
     /// Check `item`'s file, entry `index` of round `generation`, and copy it
     /// when `copy` and it isn't whole here.
     fn fetch(&self, item: &CopyItem, copy: bool, generation: u64, index: usize) -> Fetched {
-        let local_len = fs::metadata(&item.local)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len());
+        let local_len = whole_here(&item.local);
         let total = match fs::metadata(&item.source) {
             Ok(m) => m.len(),
             Err(e) => {
-                if local_len.is_some_and(|len| len > 0) {
+                if let Some(bytes) = local_len {
                     // The NAS is away: what was copied before plays on.
-                    return Fetched::Ready { copied: false };
+                    return Fetched::Ready {
+                        copied: false,
+                        bytes,
+                    };
                 }
                 if e.kind() == io::ErrorKind::NotFound && share_answers(&item.source) {
                     return Fetched::Missing(NOT_THERE.into());
@@ -679,7 +717,10 @@ impl Copier {
             }
         };
         if total > 0 && local_len == Some(total) {
-            return Fetched::Ready { copied: false };
+            return Fetched::Ready {
+                copied: false,
+                bytes: total,
+            };
         }
         if !copy {
             return Fetched::Absent;
@@ -694,7 +735,10 @@ impl Copier {
         match self.copy(item, total, generation, index) {
             Ok(CopyEnd::Done) => {
                 log::info!("copy done: {:?}", item.local);
-                Fetched::Ready { copied: true }
+                Fetched::Ready {
+                    copied: true,
+                    bytes: total,
+                }
             }
             Ok(CopyEnd::Unwanted(why)) => {
                 log::info!("copy stopped, its part kept: {:?}: {why}", item.local);
@@ -899,13 +943,13 @@ fn build_report(s: &State) -> CacheReport {
     // add to `ready`.
     for (i, (item, state)) in s.round.iter().zip(&s.states).enumerate() {
         if i >= s.round_len {
-            if matches!(state, FileState::Ready) {
+            if matches!(state, FileState::Ready(_)) {
                 ready.push(item.episode_id.clone());
             }
             continue;
         }
         let problem = match state {
-            FileState::Ready => {
+            FileState::Ready(_) => {
                 sync.cached += 1;
                 ready.push(item.episode_id.clone());
                 None
@@ -1153,7 +1197,10 @@ mod tests {
         rig.copier.set_round(plan(round, 0));
         rig.copier.spawn();
         rig.wait_until("the check", || {
-            matches!(rig.copier.state.lock().unwrap().states[0], FileState::Ready)
+            matches!(
+                rig.copier.state.lock().unwrap().states[0],
+                FileState::Ready(_)
+            )
         });
 
         assert!(rig.copier.hold(0, &local.to_string_lossy(), 3));
@@ -1197,6 +1244,31 @@ mod tests {
         assert_eq!(bytes.len(), 100);
         assert_eq!(&bytes[..30], &[9u8; 30]);
         assert_eq!(&bytes[30..], &[0u8; 70]);
+        rig.copier.stop();
+    }
+
+    #[test]
+    fn copies_deleted_after_they_were_made_are_noticed_when_they_are_to_play() {
+        // Dec 24: the cache was deleted under a running player, which opened
+        // four episodes from where they no longer were and passed over them.
+        let rig = Rig::new();
+        let round = rig.round(4, 100);
+        rig.copier.set_round(plan(round.clone(), 0));
+        rig.copier.spawn();
+        let all_here = || round.iter().all(|i| i.local.exists());
+        rig.wait_until("the copies", || {
+            let s = rig.copier.state.lock().unwrap();
+            all_here() && s.states.iter().all(|f| matches!(f, FileState::Ready(_)))
+        });
+        for item in &round {
+            fs::remove_file(&item.local).unwrap();
+        }
+        let next = round[1].local.to_string_lossy().into_owned();
+        assert!(!rig.copier.hold(1, &next, 1), "it isn't there to open");
+        rig.wait_until("the release", || rig.released() == vec![1]);
+        rig.wait_until("the window's copies again", || {
+            round[1..].iter().all(|i| i.local.exists())
+        });
         rig.copier.stop();
     }
 
@@ -1265,7 +1337,7 @@ mod tests {
         rig.wait_until("the copy", || local.exists());
         rig.wait_until("the check", || {
             let s = rig.copier.state.lock().unwrap();
-            matches!(s.states[0], FileState::Ready)
+            matches!(s.states[0], FileState::Ready(_))
         });
         assert!(rig.released().is_empty());
         rig.copier.stop();
@@ -1483,7 +1555,10 @@ mod tests {
         rig.wait_until("the copy", || first.local.exists());
         // Its next load is the copy's.
         rig.wait_until("the copy to count", || {
-            matches!(rig.copier.state.lock().unwrap().states[0], FileState::Ready)
+            matches!(
+                rig.copier.state.lock().unwrap().states[0],
+                FileState::Ready(_)
+            )
         });
         assert!(rig.copier.hold(0, &first.local.to_string_lossy(), 2));
         rig.copier.stop();

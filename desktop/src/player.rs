@@ -15,7 +15,8 @@ use shows_core::runner::{PlayerOps, PlayerShutdown, RoundEndTracker, StopFlag};
 
 use crate::mpv::{
     Handle, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE,
-    MPV_EVENT_FILE_LOADED, MPV_EVENT_HOOK, MPV_EVENT_SHUTDOWN, MpvEventEndFile, MpvEventHook,
+    MPV_EVENT_FILE_LOADED, MPV_EVENT_HOOK, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_SHUTDOWN,
+    MpvEventEndFile, MpvEventHook,
 };
 
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -30,7 +31,8 @@ struct MpvEventProperty {
 
 type Cb = Box<dyn Fn() + Send + Sync>;
 type PosCb = Box<dyn Fn(usize) + Send + Sync>;
-type TimeCb = Box<dyn Fn(Option<f64>) + Send + Sync>;
+/// The entry that failed, where it was if it had played, and mpv's reason.
+type ErrorCb = Box<dyn Fn(usize, Option<f64>, &str) + Send + Sync>;
 /// A load's entry, path and number; true when it may open now.
 type LoadCb = Box<dyn Fn(usize, String, u64) -> bool + Send + Sync>;
 /// The number of a held load the player dropped.
@@ -78,7 +80,7 @@ pub struct Player {
     cv: Condvar,
     shared: Mutex<Shared>,
     on_natural_end: Mutex<Option<Cb>>,
-    on_file_error: Mutex<Option<TimeCb>>,
+    on_file_error: Mutex<Option<ErrorCb>>,
     on_file_loaded: Mutex<Option<PosCb>>,
     on_playback_change: Mutex<Option<Cb>>,
     on_pos: Mutex<Option<PosCb>>,
@@ -95,6 +97,12 @@ pub struct Player {
     /// between the check and the hand-over: whoever `on_load` told is told of
     /// the drop too.
     held_load: Mutex<Option<HeldLoad>>,
+    /// The entry mpv opened last.
+    opening: Mutex<Option<usize>>,
+    /// The entry that failed and is stood on: its load is held, unopened, until
+    /// [`PlayerOps::retry_load`] or until mpv is asked for another. Locked
+    /// inside `held_load`'s lock or by itself.
+    failed: Mutex<Option<usize>>,
     /// Numbers each held load: mpv's hook id names the handler, the same for
     /// every load, so it can't tell a stale release from a current one.
     loads: std::sync::atomic::AtomicU64,
@@ -131,6 +139,8 @@ impl Player {
             on_buffer: Mutex::new(None),
             direct: Arc::default(),
             held_load: Mutex::new(None),
+            opening: Mutex::new(None),
+            failed: Mutex::new(None),
             loads: std::sync::atomic::AtomicU64::new(0),
         });
         let direct = player.direct.clone();
@@ -148,6 +158,10 @@ impl Player {
         // open it from (see `set_on_load`).
         if let Err(e) = player.handle.hook_add(0, "on_load", ON_LOAD_PRIORITY) {
             log::error!("loads will only open what is copied: {e}");
+        }
+        // Why a file won't open is in mpv's own errors, not in its error code.
+        if let Err(e) = player.handle.request_log_messages("error") {
+            log::error!("mpv's errors won't be in this log: {e}");
         }
         // Report which queued entry is playing so the runner routes skip/defer to
         // it and the overlay shows now-playing.
@@ -169,9 +183,10 @@ impl Player {
     pub fn set_on_natural_end(&self, f: Cb) {
         *self.on_natural_end.lock().unwrap() = Some(f);
     }
-    /// Called when mpv ends a file with an error, with the last position it
-    /// reported for it.
-    pub fn set_on_file_error(&self, f: TimeCb) {
+    /// Called when entry `pos` can't be opened or played on. mpv would go on to
+    /// the next; the player goes back to that entry and holds its load, so
+    /// playback stands there until a person moves it (contract A2).
+    pub fn set_on_file_error(&self, f: ErrorCb) {
         *self.on_file_error.lock().unwrap() = Some(f);
     }
     /// Called with the entry that loaded, read from mpv at the load.
@@ -301,19 +316,57 @@ impl Player {
             if self.drop_if_moved(&mut held) {
                 return;
             }
-            let pos = self
-                .handle
-                .get_property("playlist-playing-pos")
-                .and_then(|p| p.parse::<usize>().ok());
-            let path = self.handle.get_property("path");
-            let cb = self.on_load.lock().unwrap();
-            match (pos, path, cb.as_ref()) {
-                (Some(pos), Some(path), Some(cb)) => cb(pos, path, load),
-                _ => true,
+            let pos = self.opening_pos();
+            *self.opening.lock().unwrap() = pos;
+            self.shared.lock().unwrap().last_time_pos = None;
+            {
+                let mut failed = self.failed.lock().unwrap();
+                if failed.is_some() && *failed == pos {
+                    return; // stood on: held, and nobody waits to release it
+                }
+                *failed = None;
             }
+            self.hand_over(pos, load)
         };
         if open_now {
             self.release_load(load, None);
+        }
+    }
+
+    fn opening_pos(&self) -> Option<usize> {
+        self.handle
+            .get_property("playlist-playing-pos")
+            .and_then(|p| p.parse().ok())
+    }
+
+    /// Tell `on_load` of the load being held, `held_load`'s lock taken. True
+    /// when it may open now.
+    fn hand_over(&self, pos: Option<usize>, load: u64) -> bool {
+        let path = self.handle.get_property("path");
+        let cb = self.on_load.lock().unwrap();
+        match (pos, path, cb.as_ref()) {
+            (Some(pos), Some(path), Some(cb)) => cb(pos, path, load),
+            _ => true,
+        }
+    }
+
+    /// mpv ended the entry it opened last in an error and is moving on by
+    /// itself: bring it back there, to be held by `on_load_hook`.
+    fn stand_on_failed(&self, why: &str) {
+        let Some(pos) = *self.opening.lock().unwrap() else {
+            log::error!("mpv failed on a file it never said it was opening: {why}");
+            return;
+        };
+        let at = self.shared.lock().unwrap().last_time_pos.take();
+        *self.failed.lock().unwrap() = Some(pos);
+        if let Err(e) = self
+            .handle
+            .command_checked(&["playlist-play-index", &pos.to_string()])
+        {
+            log::error!("mpv wouldn't go back to entry {pos}, which failed: {e}");
+        }
+        if let Some(cb) = self.on_file_error.lock().unwrap().as_ref() {
+            cb(pos, at, why);
         }
     }
 
@@ -354,9 +407,13 @@ impl Player {
                     // watched. The round boundary is detected from playlist-pos
                     // -> -1 (below), not by counting end-file events, so a
                     // replayed entry (playlist-prev) never miscounts the round.
-                    let reason = unsafe {
+                    let (reason, error) = unsafe {
                         let d = (*ev).data as *const MpvEventEndFile;
-                        if d.is_null() { None } else { Some((*d).reason) }
+                        if d.is_null() {
+                            (None, 0)
+                        } else {
+                            (Some((*d).reason), (*d).error)
+                        }
                     };
                     if reason == Some(MPV_END_FILE_REASON_EOF)
                         && let Some(cb) = self.on_natural_end.lock().unwrap().as_ref()
@@ -364,10 +421,12 @@ impl Player {
                         cb();
                     }
                     if reason == Some(MPV_END_FILE_REASON_ERROR) {
-                        let at = self.shared.lock().unwrap().last_time_pos;
-                        if let Some(cb) = self.on_file_error.lock().unwrap().as_ref() {
-                            cb(at);
-                        }
+                        self.stand_on_failed(&self.handle.error_text(error));
+                    }
+                }
+                MPV_EVENT_LOG_MESSAGE => {
+                    if let Some(said) = unsafe { crate::mpv::log_text(ev) } {
+                        log::warn!("mpv: {said}");
                     }
                 }
                 MPV_EVENT_FILE_LOADED => {
@@ -413,7 +472,10 @@ impl Player {
                             // entry advance past its end so this fires
                             // instead of pausing on the final frame). The
                             // startup/idle -1 returns false and is ignored.
-                            let ended = self.shared.lock().unwrap().round.observe(i);
+                            // A failed last entry leaves the list for a moment
+                            // before the player is back on it: no round end.
+                            let ended = !(i < 0 && self.failed.lock().unwrap().is_some())
+                                && self.shared.lock().unwrap().round.observe(i);
                             if ended {
                                 self.cv.notify_all();
                             }
@@ -590,6 +652,7 @@ impl Player {
 
 impl PlayerOps for Player {
     fn load_round(&self, paths: &[&str], start: usize) {
+        *self.failed.lock().unwrap() = None;
         // One list, started at `start` through mpv's playlist-start: mpv
         // opens that entry and no other. Loading entry 0 and then moving to
         // `start` opened entry 0 first, a load nobody wanted (SHOWS-37).
@@ -628,6 +691,7 @@ impl PlayerOps for Player {
             .command(&["show-text", text, &duration_ms.to_string()]);
     }
     fn skip(&self) {
+        *self.failed.lock().unwrap() = None;
         // Force-advance to the next queued entry. At the last entry this
         // exhausts the playlist (playlist-pos -> -1), which ends the round.
         self.handle.command(&["playlist-next", "force"]);
@@ -678,6 +742,20 @@ impl PlayerOps for Player {
         self.handle.command(&["playlist-play-index", "current"]);
         self.release_if_moved();
     }
+    fn retry_load(&self) {
+        let open = {
+            let held = self.held_load.lock().unwrap();
+            if self.failed.lock().unwrap().take().is_none() {
+                return;
+            }
+            // Not held yet: it is about to be, and is then handed over as any.
+            let Some(h) = *held else { return };
+            self.hand_over(self.opening_pos(), h.load).then_some(h.load)
+        };
+        if let Some(load) = open {
+            self.release_load(load, None);
+        }
+    }
     fn wait_for_round_end(&self, stop: &StopFlag) -> Result<(), PlayerShutdown> {
         let mut s = self.shared.lock().unwrap();
         s.interrupted = false; // Reset interrupted status before waiting
@@ -700,12 +778,12 @@ impl PlayerOps for Player {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
 
     /// A real libmpv with no video, audio or window, playing generated tones.
-    fn headless() -> Arc<Player> {
+    pub(crate) fn headless() -> Arc<Player> {
         let api = crate::mpv::Api::load().unwrap_or_else(|e| {
             panic!(
                 "libmpv-2.dll isn't on PATH ({e}): CI and pull-request check put the release's \
@@ -1169,5 +1247,96 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    /// Every entry's file is gone, as on Dec 24. Returns what failed.
+    fn round_of_gone_files(
+        n: usize,
+        start: usize,
+    ) -> (Arc<Player>, mpsc::Receiver<(usize, String)>) {
+        let player = headless();
+        let (tx, failed) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        player.set_on_file_error(Box::new(move |pos, _at, why| {
+            tx.lock().unwrap().send((pos, why.to_string())).unwrap();
+        }));
+        player.set_on_load(Box::new(|_, _, _| true));
+        let paths: Vec<String> = (0..n).map(|i| format!("/nowhere/e{i}.mkv")).collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        player.load_round(&paths, start);
+        (player, failed)
+    }
+
+    fn stands_on(player: &Player, pos: usize) {
+        let deadline = std::time::Instant::now() + WAIT;
+        while !(player.held_load.lock().unwrap().is_some()
+            && player.opening_pos() == Some(pos)
+            && player.handle.get_property("playlist-pos") == Some(pos.to_string()))
+        {
+            assert!(std::time::Instant::now() < deadline, "never stood on {pos}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn playback_stands_on_a_file_that_wont_open_and_only_a_person_moves_it() {
+        let (player, failed) = round_of_gone_files(4, 0);
+        let (pos, why) = failed.recv_timeout(WAIT).unwrap();
+        assert_eq!((pos, why.as_str()), (0, "loading failed"));
+        stands_on(&player, 0);
+        assert!(
+            failed.recv_timeout(HELD).is_err(),
+            "nothing after it is tried"
+        );
+        // Tried again, it fails again, and is stood on again.
+        player.retry_load();
+        assert_eq!(failed.recv_timeout(WAIT).unwrap().0, 0);
+        stands_on(&player, 0);
+        // Moved on, it is the next one's turn, and no further.
+        PlayerOps::skip(&*player);
+        assert_eq!(failed.recv_timeout(WAIT).unwrap().0, 1);
+        stands_on(&player, 1);
+        PlayerOps::previous(&*player);
+        assert_eq!(failed.recv_timeout(WAIT).unwrap().0, 0);
+        stands_on(&player, 0);
+        assert!(failed.recv_timeout(HELD).is_err());
+    }
+
+    #[test]
+    fn a_rounds_last_file_that_wont_open_doesnt_end_the_round_until_moved_past() {
+        let (player, failed) = round_of_gone_files(2, 1);
+        assert_eq!(failed.recv_timeout(WAIT).unwrap().0, 1);
+        stands_on(&player, 1);
+        std::thread::sleep(HELD);
+        assert_eq!(player.shared.lock().unwrap().round.ended_count(), 0);
+        PlayerOps::skip(&*player);
+        let deadline = std::time::Instant::now() + WAIT;
+        while player.shared.lock().unwrap().round.ended_count() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the round never ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_file_back_in_place_opens_when_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("e0.wav");
+        let player = headless();
+        let w = watch(&player);
+        player.set_on_load(Box::new(|_, _, _| true));
+        let (tx, failed) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        player.set_on_file_error(Box::new(move |pos, _, _| {
+            tx.lock().unwrap().send(pos).unwrap()
+        }));
+        player.load_round(&[file.to_str().unwrap(), tone(440).as_str()], 0);
+        assert_eq!(failed.recv_timeout(WAIT), Ok(0));
+        stands_on(&player, 0);
+        wav(&file, 60);
+        player.retry_load();
+        assert_eq!(w.opened.recv_timeout(WAIT), Ok(0));
     }
 }

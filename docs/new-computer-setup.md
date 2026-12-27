@@ -44,8 +44,8 @@ its user in the group `tss`. Until the PC has that, the player says it can't rea
 
 On a healthy round, `file_sync.cached` should match the current round size and
 `missing` / `failed` should be zero after the first copy pass. If the app reports
-missing files, verify the source path under `S:\Jellyfin` and use the round
-repair controls only for genuinely bad current-round entries.
+missing files, verify the source path under `S:\Jellyfin`. Playback stops on an
+episode that won't open and says why; skip moves on and leaves it unwatched.
 
 ## Development setup
 

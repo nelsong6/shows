@@ -99,6 +99,45 @@ fn webview2_data_dir() -> std::path::PathBuf {
     std::path::Path::new(&base).join("shows").join("WebView2")
 }
 
+/// Have the runner hear how each load goes.
+fn connect_player(player: &Arc<Player>, runner: &Arc<Runner>) {
+    let r = runner.clone();
+    player.set_on_natural_end(Box::new(move || r.on_natural_end()));
+    let r = runner.clone();
+    player.set_on_load(Box::new(move |pos, path, hook| r.on_load(pos, &path, hook)));
+    let r = runner.clone();
+    player.set_on_load_dropped(Box::new(move |load| r.on_load_dropped(load)));
+    let r = runner.clone();
+    player.set_on_buffer(Box::new(move |ahead, full, starving| {
+        r.on_buffer(ahead, full, starving)
+    }));
+    let r = runner.clone();
+    player.set_on_file_error(Box::new(move |pos, at, why| {
+        r.on_playback_error(pos, at, why)
+    }));
+}
+
+/// Show the episode that won't open on every screen, until playback leaves it.
+fn say_unopened(server: Arc<ControlServer>) -> shows_core::runner::OnUnopened {
+    Box::new(move |episode| server.push_status(StatusPatch::unopened(episode)))
+}
+
+/// The watching cache: `SHOWS_LOCAL_WATCHING_DIR`, or `d:\downloads\Watching`, or
+/// `~/.cache/shows/Watching`. The runner deletes what it doesn't know in it, so
+/// without a home folder there is none rather than one somewhere else.
+fn watching_dir() -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    if let Some(dir) = std::env::var_os("SHOWS_LOCAL_WATCHING_DIR") {
+        return Ok(dir.into());
+    }
+    if cfg!(windows) {
+        return Ok(r"d:\downloads\Watching".into());
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or("HOME isn't set, so there is nowhere to keep copied episodes")?;
+    Ok(std::path::Path::new(&home).join(".cache/shows/Watching"))
+}
+
 /// `%APPDATA%\shows\shows.log`.
 fn log_path() -> std::path::PathBuf {
     data_dir().join("shows.log")
@@ -320,7 +359,18 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Runner pushes phase/round/advance into the control server's status.
     let stop = StopFlag::new();
     let cb = {
-        let (s_round, s_adv, s_drn, s_err, s_file_sync, s_status, s_playlist, s_watched) = (
+        let (
+            s_round,
+            s_adv,
+            s_drn,
+            s_err,
+            s_file_sync,
+            s_status,
+            s_playlist,
+            s_watched,
+            s_unopened,
+        ) = (
+            server.clone(),
             server.clone(),
             server.clone(),
             server.clone(),
@@ -369,13 +419,9 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 s_drn.push_status(StatusPatch::drained());
             })),
             on_error: Some(Box::new(move |e| {
-                let patch = if e.contains("no playable media") {
-                    StatusPatch::round_unplayable(e)
-                } else {
-                    StatusPatch::phase(StatusPhase::Error, e)
-                };
-                s_err.push_status(patch);
+                s_err.push_status(StatusPatch::phase(StatusPhase::Error, e));
             })),
+            on_unopened: Some(say_unopened(s_unopened)),
             on_cache: Some(Box::new(move |cache| {
                 let report = &cache.sync;
                 let problems: Vec<_> = report
@@ -439,6 +485,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             player.clone() as Arc<dyn PlayerOps>,
             choice,
             stop.clone(),
+            watching_dir()?,
             cb,
         )
         .with_inbox(inbox)
@@ -465,28 +512,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Player events (mpv's thread) -> runner.
-    {
-        let r = runner.clone();
-        player.set_on_natural_end(Box::new(move || r.on_natural_end()));
-    }
-    {
-        let r = runner.clone();
-        player.set_on_load(Box::new(move |pos, path, hook| r.on_load(pos, &path, hook)));
-    }
-    {
-        let r = runner.clone();
-        player.set_on_load_dropped(Box::new(move |load| r.on_load_dropped(load)));
-    }
-    {
-        let r = runner.clone();
-        player.set_on_buffer(Box::new(move |ahead, full, starving| {
-            r.on_buffer(ahead, full, starving)
-        }));
-    }
-    {
-        let r = runner.clone();
-        player.set_on_file_error(Box::new(move |at| r.on_playback_error(at)));
-    }
+    connect_player(&player, &runner);
     {
         let r = runner.clone();
         let p = player.clone();

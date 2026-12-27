@@ -30,7 +30,6 @@ import {
   setVolume as sendVolume,
   setSub,
   setAudio,
-  removeRoundEntry,
   reloadRound,
   addShow,
   previewShow,
@@ -146,7 +145,6 @@ function App() {
   const [displayVolume, setDisplayVolume] = useState(100);
   const [displayPaused, setDisplayPaused] = useState(false);
   const [controlToast, setControlToast] = useState<{message: string; level: 'info' | 'danger'} | null>(null);
-  const [repairedRoundEntries, setRepairedRoundEntries] = useState<Set<string>>(() => new Set());
 
   useEffect(() => subscribeStatus((nextStatus) => {
     setStatus(nextStatus);
@@ -568,7 +566,7 @@ function App() {
     // the paused check the bar and cursor would hide while paused — leaving the
     // controls invisible and unclickable until the mouse moves. Paused = show
     // the controls, like every other player.
-    const activelyAdvancing = status.phase === 'playing' && !displayPaused;
+    const activelyAdvancing = status.phase === 'playing' && !displayPaused && !status.unopened;
     const keepOpen = showSettings || controlsPointerDown || controlsHovered;
     window.clearTimeout(controlsIdleTimer.current);
     if (!activelyAdvancing || keepOpen) {
@@ -606,7 +604,7 @@ function App() {
       window.removeEventListener('mousemove', onActivity);
       document.removeEventListener('mouseleave', onLeaveWindow);
     };
-  }, [status.phase, displayPaused, showSettings, controlsHovered, controlsPointerDown, armControlsIdle]);
+  }, [status.phase, displayPaused, status.unopened, showSettings, controlsHovered, controlsPointerDown, armControlsIdle]);
 
   useEffect(() => {
     const clearPointerDown = () => setControlsPointerDown(false);
@@ -663,10 +661,7 @@ function App() {
     ? (selectedRoundEntry ? selectedRoundEntry.absolute_path : null)
     : playingEpisodePath;
   const alerts = status.alerts ?? [];
-  const repairableRoundProblems = status.round_blocked
-    ? (status.file_sync?.problems ?? [])
-    : [];
-  const hasRepairedRoundEntries = repairedRoundEntries.size > 0;
+  const unopened = status.unopened ?? null;
 
   const playback = status.playback;
   const commandState: CommandState = {
@@ -786,27 +781,6 @@ function App() {
 
   const handlePlayShow = (showId: string) => {
     void runControl(() => playShow(showId));
-  };
-
-  const handleRemoveRoundEntry = (episodeId: string) => {
-    const problem = status.file_sync?.problems.find((p) => p.episode_id === episodeId);
-    if (!window.confirm(`Remove ${problem?.show_name ?? 'this entry'} from the current round?`)) {
-      return;
-    }
-    void runControl(() => removeRoundEntry(episodeId), {success: true}).then((ok) => {
-      if (!ok) return;
-      setRepairedRoundEntries((prev) => {
-        const next = new Set(prev);
-        next.add(episodeId);
-        return next;
-      });
-    });
-  };
-
-  const handleReloadRound = () => {
-    void runControl(reloadRound, {success: true}).then((ok) => {
-      if (ok) setRepairedRoundEntries(new Set());
-    });
   };
 
   const runLibraryAction = async (action: () => Promise<void>, success?: string) => {
@@ -952,34 +926,6 @@ function App() {
                   </div>
                 ))}
               </div>
-              {repairableRoundProblems.length > 0 && (
-                <div className="round-repair-list">
-                  {repairableRoundProblems.map((problem) => {
-                    const removed = repairedRoundEntries.has(problem.episode_id);
-                    return (
-                      <div className={`round-repair-item${removed ? ' removed' : ''}`} key={problem.episode_id}>
-                        <div className="round-repair-copy">
-                          <div className="round-repair-title">{problem.show_name}</div>
-                          <div className="round-repair-path">{problem.source_path || problem.local_path}</div>
-                          {removed && <div className="round-repair-state">removed, reload round</div>}
-                        </div>
-                        <button
-                          className="round-repair-btn"
-                          disabled={removed}
-                          onClick={() => handleRemoveRoundEntry(problem.episode_id)}
-                        >
-                          {removed ? 'removed' : 'remove from round'}
-                        </button>
-                      </div>
-                    );
-                  })}
-                  {hasRepairedRoundEntries && (
-                    <button className="round-reload-btn" onClick={handleReloadRound}>
-                      reload round
-                    </button>
-                  )}
-                </div>
-              )}
             </div>
           )}
           <Queue
@@ -1067,7 +1013,7 @@ function App() {
         {...surfaceDragProps}
       />
       <VolumeOsd volume={volOsd} />
-      <CopyWait fileCopy={status.file_copy} />
+      {unopened ? <WontOpen episode={unopened} /> : <CopyWait fileCopy={status.file_copy} />}
       {(lead?.standing === 'offline' || lead?.apart) && !homePrompt && (!controlsIdle || lead.apart) && (
         <div className="home-pill">
           <span>{lead.apart ? 'Another device took over while this one was cut off' : 'Offline'}</span>
@@ -1440,6 +1386,15 @@ function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
           <div className="copy-wait-fill" style={{ width: `${copyPercent(own)}%` }} />
         </div>
       )}
+    </div>
+  );
+}
+
+function WontOpen({ episode }: { episode: NonNullable<Status['unopened']> }) {
+  return (
+    <div className="copy-wait danger" role="alert">
+      <div className="copy-wait-title">{episode.show_name} won't open</div>
+      <div className="copy-wait-detail">{episode.reason}. Play tries it again; N moves on and leaves it unwatched.</div>
     </div>
   );
 }

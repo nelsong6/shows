@@ -34,6 +34,7 @@ pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_HOOK: c_int = 25;
+pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 pub const MPV_END_FILE_REASON_EOF: c_int = 0;
 pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
 
@@ -52,6 +53,30 @@ pub struct MpvEventEndFile {
     pub playlist_entry_id: i64,
     pub playlist_insert_id: i64,
     pub playlist_insert_num_entries: c_int,
+}
+
+#[repr(C)]
+struct MpvEventLogMessage {
+    prefix: *const c_char,
+    level: *const c_char,
+    text: *const c_char,
+    log_level: c_int,
+}
+
+/// What a log-message event says, with the part of mpv saying it.
+///
+/// # Safety
+/// `ev` is the event [`Handle::wait_event`] returned last.
+pub unsafe fn log_text(ev: *const MpvEvent) -> Option<String> {
+    unsafe {
+        let said = (*ev).data as *const MpvEventLogMessage;
+        if said.is_null() || (*said).text.is_null() || (*said).prefix.is_null() {
+            return None;
+        }
+        let prefix = CStr::from_ptr((*said).prefix).to_string_lossy();
+        let text = CStr::from_ptr((*said).text).to_string_lossy();
+        Some(format!("{prefix}: {}", text.trim_end()))
+    }
 }
 
 #[repr(C)]
@@ -135,6 +160,8 @@ type FnGetPropStr = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_c
 type FnCommand = unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int;
 type FnObserve = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int;
 type FnWaitEvent = unsafe extern "C" fn(*mut c_void, f64) -> *mut MpvEvent;
+type FnErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnRequestLog = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type FnWakeup = unsafe extern "C" fn(*mut c_void);
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnHookAdd = unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int;
@@ -159,6 +186,8 @@ pub struct Api {
     pub command: FnCommand,
     pub observe_property: FnObserve,
     pub wait_event: FnWaitEvent,
+    pub error_string: FnErrorString,
+    pub request_log_messages: FnRequestLog,
     pub wakeup: FnWakeup,
     pub free: FnFree,
     pub hook_add: FnHookAdd,
@@ -200,6 +229,8 @@ impl Api {
                 command: sym!("mpv_command"),
                 observe_property: sym!("mpv_observe_property"),
                 wait_event: sym!("mpv_wait_event"),
+                error_string: sym!("mpv_error_string"),
+                request_log_messages: sym!("mpv_request_log_messages"),
                 wakeup: sym!("mpv_wakeup"),
                 free: sym!("mpv_free"),
                 hook_add: sym!("mpv_hook_add"),
@@ -274,7 +305,11 @@ impl Handle {
 
     pub fn set_property(&self, name: &str, value: &str) {
         if let (Ok(n), Ok(v)) = (CString::new(name), CString::new(value)) {
-            unsafe { (self.api.set_property_string)(self.ctx, n.as_ptr(), v.as_ptr()) };
+            let result =
+                unsafe { (self.api.set_property_string)(self.ctx, n.as_ptr(), v.as_ptr()) };
+            if result < 0 {
+                log::warn!("mpv refused {name}={value}: {}", self.error_text(result));
+            }
         }
     }
 
@@ -324,13 +359,33 @@ impl Handle {
         let cstrs: Vec<CString> = args.iter().filter_map(|a| CString::new(*a).ok()).collect();
         let mut ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(null_mut());
-        unsafe { (self.api.command)(self.ctx, ptrs.as_ptr()) };
+        let result = unsafe { (self.api.command)(self.ctx, ptrs.as_ptr()) };
+        if result < 0 {
+            log::warn!("mpv refused {args:?}: {}", self.error_text(result));
+        }
     }
 
     pub fn observe_property_string(&self, reply: u64, name: &str) {
         // MPV_FORMAT_STRING = 1
         if let Ok(n) = CString::new(name) {
             unsafe { (self.api.observe_property)(self.ctx, reply, n.as_ptr(), 1) };
+        }
+    }
+
+    /// mpv's words for one of its error codes.
+    pub fn error_text(&self, code: c_int) -> String {
+        // A static string for any code, a known one or not.
+        unsafe { CStr::from_ptr((self.api.error_string)(code)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Have mpv send what it logs at `level` and above as events.
+    pub fn request_log_messages(&self, level: &str) -> Result<(), String> {
+        let level = CString::new(level).map_err(|e| e.to_string())?;
+        match unsafe { (self.api.request_log_messages)(self.ctx, level.as_ptr()) } {
+            r if r < 0 => Err(self.error_text(r)),
+            _ => Ok(()),
         }
     }
 

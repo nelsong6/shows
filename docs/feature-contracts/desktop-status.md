@@ -84,7 +84,7 @@ sent again whenever one changes:
 - `ready`: the episode IDs of the round's files whole in the cache.
 - `summary`: concise human-readable count summary.
 - `incomplete`: true when `missing > 0 || failed > 0`.
-- `problems`: capped example list for repair UI and alerts.
+- `problems`: capped example list for alerts.
 
 Each problem contains `episode_id`, `show_name`, `source_path`, `local_path`,
 and `reason`.
@@ -115,21 +115,8 @@ the NAS.
 
 ## Error And Alert Fields
 
-- `error_kind`: currently `round_unplayable` for a round that produced no playable media; otherwise `null`.
-- `round_blocked`: true only while a round-unplayable error is active.
+- `unopened`: `null`, or the episode playback stands on because its file won't
+  open (A2 in [round-and-advance.md](round-and-advance.md)): `episode_id`,
+  `show_name`, `reason`, `local_path` and `source_path`. The overlay shows it
+  over the video and keeps the controls up; it is also the first alert.
 - `alerts`: derived server-side from status, database and file-sync state.
-
-Any non-error phase patch must clear stale round error state by setting
-`error_kind: null` and `round_blocked: false`.
-
-## Manual Repair And Reload
-
-When `round_blocked` is true and `file_sync.problems` includes bad entries, the
-frontend may call `POST /round/remove-entry` for one or more `episode_id`s. The
-server removes those rows from the authoritative `round_queue`.
-
-The frontend must then call `POST /round/reload`, the palette's **Catch up**.
-Reload interrupts the player and wakes a runner waiting on the blocked round,
-causing it to rebuild from the repaired `round_queue` without restarting
-the app. Reload is deliberate; removing entries alone does not mutate the
-already-loaded in-memory playlist.
