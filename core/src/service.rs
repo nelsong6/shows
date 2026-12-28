@@ -64,6 +64,11 @@ impl Service {
         &self.address
     }
 
+    /// What this device signs in with, here and to another device's player.
+    pub fn token(&self) -> Result<Option<String>, String> {
+        (self.token)()
+    }
+
     /// The term this device leads under from now on; 0 once it doesn't lead.
     pub fn set_term(&self, term: u64) {
         self.term.store(term, Ordering::SeqCst);

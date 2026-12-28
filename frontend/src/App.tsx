@@ -9,6 +9,8 @@ import {
   ControlError,
   goOffline,
   takeOver,
+  followSound,
+  followLater,
   type Bring,
   type CheckHome,
   type Spot,
@@ -63,6 +65,8 @@ const VOLUME_MIN = 0;
 const VOLUME_MAX = 130;
 const VOLUME_STEP = 5;
 const CONTROLS_IDLE_MS = 2000;
+// One press of the followed sound's "earlier" or "later", as on the phone.
+const FOLLOW_NUDGE_MS = 50;
 // How long the time or the name stays up when its key is pressed and the pointer is still.
 const ASKED_SHOWN_MS = 4000;
 const PIN_ACK_TIMEOUT_MS = 1500;
@@ -203,11 +207,12 @@ function App() {
   // A window opened while another device plays says so once. One that was just
   // taken over from has been told already.
   const lead = status.lead;
+  const follow = status.follow ?? null;
   const asked = useRef<string | null>(null);
   useEffect(() => {
     if (!lead) return;
     if (lead.standing === 'following' && lead.playing) {
-      if (asked.current === null) setHomePrompt({kind: 'elsewhere'});
+      if (asked.current === null && !status.follow) setHomePrompt({kind: 'elsewhere'});
       asked.current = lead.device ?? '';
     } else if (lead.standing === 'leading') {
       asked.current = '';
@@ -262,8 +267,10 @@ function App() {
   });
   useEffect(() => {
     pbRef.current = status.playback;
-    if (status.playback?.volume != null) {
-      const currentVolume = clampVolume(status.playback.volume);
+    // Followed, what is heard here is the follower's, at a volume of its own.
+    const heardVolume = status.follow?.volume ?? status.playback?.volume;
+    if (heardVolume != null) {
+      const currentVolume = clampVolume(heardVolume);
       const desired = volumeSync.current.desired;
       if (desired === null || Math.abs(currentVolume - desired) < 0.5) {
         volumeSync.current.desired = null;
@@ -280,7 +287,7 @@ function App() {
         setDisplayPaused(currentPaused);
       }
     }
-  }, [status.playback]);
+  }, [status.playback, status.follow?.volume]);
 
   // Auto-hide timer for the volume OSD, held in a ref so the mount-once key
   // handler can re-arm it without re-binding.
@@ -705,6 +712,8 @@ function App() {
     roundShown: roundOnScreen,
     databaseReachable: status.database?.reachable ?? false,
     waitingForHome: status.lead?.standing === 'offline' || !!status.lead?.apart,
+    otherDevice: follow?.device ?? (lead?.standing === 'following' ? lead.device ?? null : null),
+    following: !!follow,
     playlist: status.playlist,
     playlists: status.playlists ?? [],
     round,
@@ -756,6 +765,9 @@ function App() {
         break;
       case 'offline':
         setHomePrompt({kind: 'offline'});
+        break;
+      case 'follow':
+        void runControl(() => followSound(!follow));
         break;
       case 'back':
         void runControl(() => seekRelative(-10));
@@ -1084,7 +1096,20 @@ function App() {
           <button onClick={() => void askHome()}>Check home</button>
         </div>
       )}
-      {lead?.standing === 'away' && !homePrompt && (
+      {follow && !homePrompt && (!controlsIdle || follow.trouble) && (
+        <FollowPill
+          follow={follow}
+          onLater={(ms) => void runControl(() => followLater(ms))}
+          onStop={() => void runControl(() => followSound(false))}
+        />
+      )}
+      {!follow && lead?.standing === 'following' && !lead.apart && !homePrompt && !controlsIdle && (
+        <div className="home-pill">
+          <span>{lead.playing ? `Playing on ${lead.device}` : `Shows is open on ${lead.device}, paused`}</span>
+          <button onClick={() => runCommand('follow')}>Follow its sound</button>
+        </div>
+      )}
+      {!follow && lead?.standing === 'away' && !homePrompt && (
         <div className="home-pill">
           <span>Can't reach home</span>
           <button onClick={() => setHomePrompt({kind: 'offline'})}>Play offline</button>
@@ -1096,6 +1121,7 @@ function App() {
           device={lead?.device}
           onClose={() => setHomePrompt(null)}
           onTakeOver={() => { setHomePrompt(null); void runControl(takeOver); }}
+          onFollow={() => { setHomePrompt(null); void runControl(() => followSound(true)); }}
           onAskOffline={() => setHomePrompt({kind: 'offline'})}
           onOffline={() => { setHomePrompt(null); void runControl(goOffline, {success: true}); }}
           onBring={(choice) => { setHomePrompt(null); void runControl(() => bringHome(choice), {success: true}); }}
@@ -1351,11 +1377,12 @@ function spotText(spot: Spot | null): string {
 
 // The questions about who plays, each asked by a person's own press or by opening
 // the window while another device plays. Escape and "Not now" change nothing.
-function HomeQuestion({ prompt, device, onClose, onTakeOver, onAskOffline, onOffline, onBring }: {
+function HomeQuestion({ prompt, device, onClose, onTakeOver, onFollow, onAskOffline, onOffline, onBring }: {
   prompt: HomePrompt;
   device?: string;
   onClose: () => void;
   onTakeOver: () => void;
+  onFollow: () => void;
   onAskOffline: () => void;
   onOffline: () => void;
   onBring: (choice: Bring) => void;
@@ -1368,8 +1395,8 @@ function HomeQuestion({ prompt, device, onClose, onTakeOver, onAskOffline, onOff
   switch (prompt.kind) {
     case 'elsewhere':
       title = `Playing on ${device ?? 'another device'}`;
-      detail = ['Take over here? It carries on from the same spot and stops there.'];
-      choices = [{label: 'Take over here', act: onTakeOver}];
+      detail = ['Take over here? It carries on from the same spot and stops there. Or follow along: it plays on there, and you hear it here too.'];
+      choices = [{label: 'Take over here', act: onTakeOver}, {label: 'Follow along, sound only', act: onFollow}];
       break;
     case 'away':
       title = "Can't reach home";
@@ -1414,6 +1441,33 @@ function HomeQuestion({ prompt, device, onClose, onTakeOver, onAskOffline, onOff
         {choices.map((c) => <button key={c.label} onClick={c.act}>{c.label}</button>)}
         <button className="quiet" onClick={onClose}>Not now</button>
       </div>
+    </div>
+  );
+}
+
+// Hearing another device's sound here. It names no show and no time.
+function FollowPill({ follow, onLater, onStop }: {
+  follow: NonNullable<Status['follow']>;
+  onLater: (ms: number) => void;
+  onStop: () => void;
+}) {
+  const said = follow.trouble
+    ?? {
+      finding: `Finding ${follow.device}`,
+      opening: `Joining ${follow.device}`,
+      waiting: `Nothing is playing on ${follow.device}`,
+      playing: `Sound from ${follow.device}`,
+      paused: `Paused on ${follow.device}`,
+      trouble: `Can't follow ${follow.device}`,
+    }[follow.state];
+  const later = follow.later_ms / 1000;
+  return (
+    <div className="home-pill follow-pill" role="status">
+      <span className={follow.trouble ? 'follow-trouble' : undefined}>{said}</span>
+      <button onClick={() => onLater(-FOLLOW_NUDGE_MS)} title="Sound a little earlier here">− earlier</button>
+      <span className="follow-later">{later === 0 ? 'in step' : `${later > 0 ? '+' : '−'}${Math.abs(later).toFixed(2)} s`}</span>
+      <button onClick={() => onLater(FOLLOW_NUDGE_MS)} title="Sound a little later here">later +</button>
+      <button onClick={onStop}>Stop</button>
     </div>
   );
 }

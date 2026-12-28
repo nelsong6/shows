@@ -38,6 +38,7 @@ core/                 shows-core; pure Rust, #![forbid(unsafe_code)]
     calls.rs          the reads and transactions the service answers
     service.rs        the player's connection to the service
     leader.rs         who leads, and by which term
+    follow.rs         keeping step with another device's player, pure
     home.rs           this device's side of it: open, take over, beat, lost touch
     away.rs           what is kept for offline mode, and bringing it back
     sign_in.rs        this PC's sign-in to the service (OpenBao)
@@ -57,6 +58,7 @@ desktop/              shows-desktop; the window and the only unsafe code
   src/
     main.rs           process wiring and shared/local database configuration
     compositor.rs     DirectComposition window and WebView2 overlay
+    follow.rs         hearing here what another device plays
     gl.rs             libmpv OpenGL to shared D3D texture
     mpv.rs            dynamically loaded libmpv FFI
     player.rs         player wrapper and event pump

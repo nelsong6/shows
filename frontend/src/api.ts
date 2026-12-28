@@ -114,6 +114,16 @@ export type Lead = {
   apart: boolean;
 };
 
+// Hearing here what the leading device plays; null unless it is on.
+export type Follow = {
+  device: string;
+  state: 'finding' | 'opening' | 'waiting' | 'playing' | 'paused' | 'trouble';
+  trouble: string | null;
+  // This device's own; the other's volume, muted or not, is its own.
+  volume: number;
+  later_ms: number;
+};
+
 export type Spot = {show: string; episode: string; episode_id: string; position: number};
 
 export type CheckHome =
@@ -126,6 +136,7 @@ export type Bring = 'add_watched' | 'use_this_spot' | 'discard';
 
 export type Status = {
   lead?: Lead | null;
+  follow?: Follow | null;
   phase: Phase;
   message: string;
   // The playlist this computer plays, and every playlist it could switch to.
@@ -252,6 +263,14 @@ export async function pause(paused: boolean): Promise<ControlResult> {
 
 export async function takeOver(): Promise<ControlResult> {
   return postControl('/home/take-over');
+}
+
+export async function followSound(on: boolean): Promise<ControlResult> {
+  return postControl('/follow', {on});
+}
+
+export async function followLater(byMs: number): Promise<ControlResult> {
+  return postControl('/follow/later', {by_ms: byMs});
 }
 
 export async function goOffline(): Promise<ControlResult> {

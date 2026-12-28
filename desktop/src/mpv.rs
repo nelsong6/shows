@@ -33,6 +33,7 @@ pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_END_FILE: c_int = 7;
+pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_HOOK: c_int = 25;
 pub const MPV_EVENT_LOG_MESSAGE: c_int = 2;
 pub const MPV_END_FILE_REASON_EOF: c_int = 0;
@@ -293,6 +294,46 @@ impl Handle {
                 "auto-copy-safe"
             },
         );
+        let r = unsafe { (h.api.initialize)(h.ctx) };
+        if r < 0 {
+            return Err(format!("mpv_initialize failed: {r}"));
+        }
+        Ok(h)
+    }
+
+    /// A core that plays sound alone, held paused. `options` go last, over the rest.
+    pub fn sound_only(api: Arc<Api>, options: &[(&str, &str)]) -> Result<Handle, String> {
+        let ctx = unsafe { (api.create)() };
+        if ctx.is_null() {
+            return Err("mpv_create returned null".into());
+        }
+        let h = Handle { api, ctx };
+        for (name, value) in [
+            ("terminal", "no"),
+            ("config", "no"),
+            ("vid", "no"),
+            ("sid", "no"),
+            ("force-window", "no"),
+            ("audio-display", "no"),
+            ("idle", "yes"),
+            ("pause", "yes"),
+            // At the end it stays, so the other device may go back in the episode.
+            ("keep-open", "yes"),
+            ("keep-open-pause", "no"),
+            ("hr-seek", "yes"),
+            // Its small changes of speed then sound like nothing at all, where mpv's own
+            // stretching could be heard.
+            ("audio-pitch-correction", "no"),
+            // Read ahead: the file is on the NAS.
+            ("cache", "yes"),
+            ("demuxer-readahead-secs", "30"),
+            ("title", "Shows, following"),
+        ]
+        .iter()
+        .chain(options)
+        {
+            h.set_option(name, value);
+        }
         let r = unsafe { (h.api.initialize)(h.ctx) };
         if r < 0 {
             return Err(format!("mpv_initialize failed: {r}"));

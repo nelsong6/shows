@@ -19,6 +19,10 @@ export type CommandState = {
   databaseReachable: boolean;
   // Playing on its own by choice, or holding what was watched while cut off.
   waitingForHome: boolean;
+  // Another device has Shows open and leads: its name.
+  otherDevice: string | null;
+  // Its sound is heard here.
+  following: boolean;
   playlist: string;
   playlists: string[];
   round: {show_id: string; show_name: string; playlist?: string}[];
@@ -83,6 +87,14 @@ export function paletteCommands(s: CommandState): Command[] {
     s.waitingForHome
       ? {id: 'check-home', name: 'Check home', description: 'Take what you watched here home'}
       : {id: 'offline', name: 'Play offline', description: 'Play on this device alone until you check home'},
+    s.following
+      ? {id: 'follow', name: 'Stop following the sound', description: `Stop hearing what ${s.otherDevice ?? 'the other device'} plays`}
+      : {
+          id: 'follow',
+          name: 'Follow the sound',
+          description: `Hear here what ${s.otherDevice ?? 'another device'} plays, in step with it`,
+          unavailable: s.otherDevice ? undefined : 'no other device has Shows open',
+        },
     {id: 'back', name: 'Seek back 10 seconds', description: 'Rewind this episode', unavailable: playback},
     {id: 'forward', name: 'Seek forward 10 seconds', description: 'Skip ahead in this episode', unavailable: playback},
     {id: 'louder', name: 'Volume up', description: 'Raise the volume by 5', unavailable: playback},

@@ -2196,3 +2196,15 @@ button.display-now-playing:hover {
   gap: 8px;
   min-width: 0;
 }
+.follow-pill {
+  max-width: calc(100vw - 32px);
+  gap: 8px;
+}
+.follow-later {
+  min-width: 56px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.follow-trouble {
+  color: var(--state-danger-fg);
+}

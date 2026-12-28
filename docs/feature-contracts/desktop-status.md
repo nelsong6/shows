@@ -68,6 +68,11 @@ Each `round[]` item contains:
 `standing` (`away`, `leading`, `cut_off`, `following` or `offline`),
 `device` and `playing` (the leader's, when following), and `apart` (it holds something Check home would settle).
 
+`follow` is null unless this device plays the leader's sound along ("Following the sound" in
+[one leader](one-leader.md)): `device`, `state` (`finding`, `opening`, `waiting`, `playing`,
+`paused` or `trouble`), `trouble` (why it can't, or null), `volume` (the follower's own) and
+`later_ms`. `playback` stays the window's own player's.
+
 `sync` and `startup_sync` are absent. A revision change is broadcast through the
 normal status stream so the frontend can refresh library reads after another
 computer commits an edit.

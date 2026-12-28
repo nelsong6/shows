@@ -16,6 +16,7 @@ mod audio_monitor;
 mod compositor;
 #[cfg(windows)]
 mod gl;
+mod follow;
 mod info;
 #[cfg(not(windows))]
 #[path = "linux/locks.rs"]
@@ -305,6 +306,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let service = shows_service();
     log::info!("the library is at {}", service.address());
     let home = Arc::new(Home::new(service.clone()));
+    let followed_home = home.clone();
     let replica = Arc::new(Replica::remote(service.clone()));
     let pending = Arc::new(PendingWatches::for_database(&data_dir(), &shared_db_path));
     let leaves = Arc::new(LeaveLog::for_database(
@@ -336,7 +338,7 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // mpv + player + compositor. The render context (created in the compositor)
     // must exist before the runner loads a file, or video comes up blank.
     let api = mpv::Api::load().map_err(to_err)?;
-    let handle = Arc::new(mpv::Handle::create(api).map_err(to_err)?);
+    let handle = Arc::new(mpv::Handle::create(api.clone()).map_err(to_err)?);
     let player = Player::new(handle.clone());
     if let Ok(Some(vol)) = replica.get_volume() {
         player.set_volume(vol);
@@ -511,6 +513,22 @@ fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         false,
         false,
     ));
+
+    // Hearing here what another device plays, with a player of its own.
+    {
+        let follow = Arc::new(follow::FollowSound::new(
+            api,
+            followed_home,
+            replica.clone(),
+            follow::reach(Arc::new(move || {
+                service.token()?.ok_or("this PC has no sign-in".to_string())
+            })),
+            data_dir().join("follow.json"),
+        ));
+        let s = server.clone();
+        follow.set_on_change(Box::new(move || s.notify()));
+        server.set_follow(follow);
+    }
 
     // Player events (mpv's thread) -> runner.
     connect_player(&player, &runner);

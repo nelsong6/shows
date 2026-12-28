@@ -18,6 +18,7 @@ the NAS:       the videos, which each device copies ahead of itself
 ```
 
 - **One leader at a time.** A device that opens goes to the leader's episode and spot. If that one is still playing, the new one is asked "Playing on nelsonpc. Take over here?" and changes nothing until answered. The one taken over from pauses and says so.
+- **Another device can listen along.** "Follow its sound" plays on this PC the sound of what the leader plays, in step and at a volume of its own; the leader and the place are untouched.
 - **The service tells every device at once** when the lead, the place or the library changes.
 - **A lost connection doesn't stop what plays.** When it returns the player carries on if nobody else took the lead; if someone did, it writes nothing and asks.
 - **Offline is chosen:** a button and a confirmation. "Check home" brings back what was watched, or asks when home has moved on.

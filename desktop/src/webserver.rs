@@ -20,6 +20,7 @@ use shows_core::replica::{DbError, Replica};
 use shows_core::runner::{ControlOutcome, Runner, Unopened};
 use shows_core::scan;
 
+use crate::follow::FollowSound;
 use crate::player::Player;
 
 #[cfg(not(debug_assertions))]
@@ -332,6 +333,7 @@ pub struct ControlServer {
     status_seq: AtomicU64,
     player: Mutex<Option<Arc<Player>>>,
     runner: Mutex<Option<Arc<Runner>>>,
+    follow: Mutex<Option<Arc<FollowSound>>>,
     on_fullscreen: Mutex<Option<FullscreenCb>>,
     on_stay_on_top: Mutex<Option<StayOnTopCb>>,
     on_window_action: Mutex<Option<WindowActionCb>>,
@@ -366,6 +368,7 @@ impl ControlServer {
             status_seq: AtomicU64::new(0),
             player: Mutex::new(None),
             runner: Mutex::new(None),
+            follow: Mutex::new(None),
             on_fullscreen: Mutex::new(None),
             on_stay_on_top: Mutex::new(None),
             on_window_action: Mutex::new(None),
@@ -381,6 +384,9 @@ impl ControlServer {
     }
     pub fn set_runner(&self, r: Arc<Runner>) {
         *self.runner.lock().unwrap() = Some(r);
+    }
+    pub fn set_follow(&self, f: Arc<FollowSound>) {
+        *self.follow.lock().unwrap() = Some(f);
     }
     pub fn set_on_fullscreen(&self, f: FullscreenCb) {
         *self.on_fullscreen.lock().unwrap() = Some(f);
@@ -592,6 +598,9 @@ impl ControlServer {
             "/home/take-over" => self.respond_runner_outcome(request, |r| r.take_over()),
             "/home/offline" => {
                 let confirmed = read_body(&mut request)["confirmed"] == true;
+                if confirmed && let Some(f) = self.follow() {
+                    f.stop();
+                }
                 self.respond_runner_outcome(request, |r| r.go_offline(confirmed));
             }
             "/home/check" => {
@@ -614,6 +623,14 @@ impl ControlServer {
                         &json!({"ok": false, "status": "unknown_choice", "message": e.to_string()}),
                     ),
                 }
+            }
+            "/follow" => self.follow_sound(request),
+            "/follow/later" => {
+                let by = read_body(&mut request)["by_ms"].as_i64();
+                if let (Some(f), Some(by)) = (self.follow().filter(|f| f.is_on()), by) {
+                    f.nudge(by);
+                }
+                respond_control_ok(request, "follow_moved", "moved");
             }
             "/skip" => {
                 self.respond_runner_outcome(request, |r| r.skip());
@@ -756,8 +773,13 @@ impl ControlServer {
             "/volume" => {
                 let b = read_body(&mut request);
                 if let Some(v) = b.get("volume").and_then(Value::as_f64) {
-                    self.with_player(|p| p.set_volume(v));
-                    self.save_volume(v);
+                    // Followed, what is heard here is the follower's.
+                    if let Some(f) = self.follow().filter(|f| f.is_on()) {
+                        f.set_volume(v);
+                    } else {
+                        self.with_player(|p| p.set_volume(v));
+                        self.save_volume(v);
+                    }
                 }
                 respond_control_ok(request, "volume_updated", "volume updated");
             }
@@ -1341,6 +1363,9 @@ impl ControlServer {
         if let Some(r) = self.runner.lock().unwrap().as_ref() {
             status.insert("lead".into(), r.lead_status());
         }
+        if let Some(f) = self.follow.lock().unwrap().as_ref() {
+            status.insert("follow".into(), f.status());
+        }
         status.insert("alerts".into(), status_alerts(&status));
         Value::Object(status)
     }
@@ -1362,6 +1387,38 @@ impl ControlServer {
         let response =
             Response::new(StatusCode(200), headers, reader, None, None).with_chunked_threshold(0);
         let _ = request.respond(response);
+    }
+
+    fn follow(&self) -> Option<Arc<FollowSound>> {
+        self.follow.lock().unwrap().clone()
+    }
+
+    /// Hear here what the leading device plays, or stop hearing it.
+    fn follow_sound(&self, mut request: Request) {
+        let on = read_body(&mut request)["on"] == true;
+        let Some(follow) = self.follow() else {
+            return respond_json(
+                request,
+                503,
+                &json!({"ok": false, "status": "follow_unavailable", "message": "Shows is still opening"}),
+            );
+        };
+        if !on {
+            follow.stop();
+            return respond_control_ok(request, "follow_stopped", "stopped following");
+        }
+        let volume = (self.player.lock().unwrap().as_ref())
+            .and_then(|p| p.playback_state()["volume"].as_f64());
+        match follow.start(volume) {
+            Ok(device) => {
+                respond_control_ok(request, "following", &format!("following {device}"))
+            }
+            Err(why) => respond_json(
+                request,
+                409,
+                &json!({"ok": false, "status": "nothing_to_follow", "message": why}),
+            ),
+        }
     }
 
     fn with_player(&self, f: impl FnOnce(&Player)) {

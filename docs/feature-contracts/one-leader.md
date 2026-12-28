@@ -57,6 +57,29 @@ Tests: beside each, and `server/tests/players.rs`, which runs whole players agai
 - **L14. Home has moved on:** nothing changes until one of these is chosen: add what was watched
   and keep home's spot; add it and move home to this spot; or let the offline part go.
 
+## Following the sound
+
+Nelson, 2026-12-27: "a mode where i just followed the audio of upstairspc's player [...] there
+might be times where i mute on the followed device and just listen on the follower".
+Code: `core/src/follow.rs` (keeping step, pure), `desktop/src/follow.rs` (the sound's own player).
+
+- **F1. It only listens.** A PC that follows the sound takes no lead, keeps no place and marks
+  nothing watched. A second libmpv plays the episode's sound from the NAS; the window's own
+  player stays paused where it was, and nothing here controls the other device.
+- **F2. It is asked for:** the third answer to L4's question, the button shown while another
+  device leads, or "Follow the sound" in the palette. It isn't remembered at the next start.
+- **F3. Each has its own volume.** The volume keys, bar and wheel are the follower's while it
+  follows, kept on this PC and never home's. Muting the followed device changes nothing here,
+  and following never starts silent.
+- **F4. In step.** The other player's status feed (its network port, as a remote reads it) says
+  where it is. A small difference is closed by running up to 2 % fast or slow, more than a
+  quarter of a second by a jump. "Earlier" and "later" move it by 0.05 s for what no program can
+  see, such as a TV's delay, and are kept for each device.
+- **F5. It goes along** with pauses, jumps, audio tracks, the next episode and a lead that moves
+  to another device. What it can't do it says on the screen, names no show, and tries again.
+- **F6. Playing here ends it.** Pressing play is L3 or L4 as ever; once this PC leads there is
+  nothing left to follow.
+
 ## Signing in
 
 - **L15.** A device proves who it is with a token OpenBao signs for the service (audience

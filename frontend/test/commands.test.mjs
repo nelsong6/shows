@@ -18,6 +18,8 @@ const playing = {
   roundShown: false,
   databaseReachable: true,
   waitingForHome: false,
+  otherDevice: null,
+  following: false,
   playlist: 'nelson',
   playlists: ['nelson', 'kids'],
   round: [
@@ -48,6 +50,15 @@ test('every shortcut runs a command the palette lists with that key', () => {
   }
   assert.equal(keyCommand('/'), null);
   assert.equal(keyCommand('x'), null);
+});
+
+test('the sound can be followed only while another device leads', () => {
+  const row = (state) => paletteCommands({...playing, ...state}).find((c) => c.id === 'follow');
+  assert.equal(row({}).unavailable, 'no other device has Shows open');
+  const ready = row({otherDevice: 'upstairspc'});
+  assert.equal(ready.unavailable, undefined);
+  assert.match(ready.description, /upstairspc/);
+  assert.equal(row({otherDevice: 'upstairspc', following: true}).name, 'Stop following the sound');
 });
 
 test('rows name their key and explain what cannot run', () => {

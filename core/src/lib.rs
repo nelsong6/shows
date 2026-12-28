@@ -13,6 +13,7 @@ pub mod copier;
 pub mod direct;
 pub mod downloads;
 pub mod engine;
+pub mod follow;
 pub mod home;
 pub mod inbox;
 pub mod leader;
