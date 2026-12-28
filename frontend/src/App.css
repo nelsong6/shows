@@ -2172,3 +2172,27 @@ ul.queue li .q-cache {
     position: sticky;
   }
 }
+
+/* What's playing: the way to ask, then the show and its playlist. */
+button.display-now-playing {
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  cursor: pointer;
+}
+button.display-now-playing:hover {
+  text-decoration: underline;
+}
+.hud-playlist {
+  font-size: 10px;
+  color: var(--fg-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.mini-now-playing {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}

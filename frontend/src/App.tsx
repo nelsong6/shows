@@ -63,8 +63,8 @@ const VOLUME_MIN = 0;
 const VOLUME_MAX = 130;
 const VOLUME_STEP = 5;
 const CONTROLS_IDLE_MS = 2000;
-// How long the time stays up when its key is pressed and the pointer is still.
-const TIME_SHOWN_MS = 4000;
+// How long the time or the name stays up when its key is pressed and the pointer is still.
+const ASKED_SHOWN_MS = 4000;
 const PIN_ACK_TIMEOUT_MS = 1500;
 
 function clampVolume(volume: number): number {
@@ -139,8 +139,9 @@ function App() {
   const [showDetails, setShowDetails] = useState<ShowDetailsResponse | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [menuTab, setMenuTab] = useState<MenuTab>('overview');
-  // What a person has asked to see, for as long as they are looking. Neither is
+  // What a person has asked to see, for as long as they are looking. None is
   // remembered: see "Information on request" in desktop-shell.md.
+  const [nameShown, setNameShown] = useState(false);
   const [timeShown, setTimeShown] = useState(false);
   const [roundShown, setRoundShown] = useState(false);
   const [palette, setPalette] = useState<{anchor: PaletteAnchor; from: HTMLInputElement | HTMLTextAreaElement | null} | null>(null);
@@ -658,12 +659,15 @@ function App() {
   const playingByShow = new Set((status.round ?? []).map((r) => r.show_id));
   const roundActive = status.phase === 'playing';
   const overlayVisible = !roundActive || showSettings;
-  // The time goes with the controls, and everything asked for goes with the menu.
+  // The name and the time go with the controls, and everything asked for goes with the menu.
   useEffect(() => {
-    if (controlsIdle) setTimeShown(false);
+    if (!controlsIdle) return;
+    setNameShown(false);
+    setTimeShown(false);
   }, [controlsIdle]);
   useEffect(() => {
     if (overlayVisible) return;
+    setNameShown(false);
     setTimeShown(false);
     setRoundShown(false);
     setSelected(null);
@@ -696,6 +700,7 @@ function App() {
     fullscreen: !!status.window_fullscreen,
     maximized: !!status.window_maximized,
     dashboardOpen: showSettings,
+    nameShown,
     timeShown,
     roundShown: roundOnScreen,
     databaseReachable: status.database?.reachable ?? false,
@@ -706,6 +711,13 @@ function App() {
     pos,
   };
   const commands = paletteCommands(commandState);
+
+  // Brings the controls up for something they were asked to show.
+  const holdControls = () => {
+    setControlsIdle(false);
+    const advancing = roundActive && !displayPaused && !unopened;
+    if (advancing && !showSettings && !controlsHovered && !controlsPointerDown) armControlsIdle(ASKED_SHOWN_MS);
+  };
 
   const runCommand = (id: string) => {
     const command = commands.find((c) => c.id === id);
@@ -771,11 +783,11 @@ function App() {
         break;
       case 'time':
         setTimeShown(!timeShown);
-        if (!timeShown) {
-          setControlsIdle(false);
-          const advancing = roundActive && !displayPaused && !unopened;
-          if (advancing && !showSettings && !controlsHovered && !controlsPointerDown) armControlsIdle(TIME_SHOWN_MS);
-        }
+        if (!timeShown) holdControls();
+        break;
+      case 'name':
+        setNameShown(!nameShown);
+        if (!nameShown) holdControls();
         break;
       case 'round':
         setRoundShown(!roundOnScreen);
@@ -963,7 +975,13 @@ function App() {
                   <div className={`status-alert ${alert.level}`} key={`${alert.title}-${index}`}>
                     <div className="alert-title">{alert.title}</div>
                     <div className="alert-message">{alert.message}</div>
-                    {alert.detail && <div className="alert-detail">{alert.detail}</div>}
+                    {alert.detail && (
+                      // Closed, as it names the shows it is about.
+                      <details className="alert-detail">
+                        <summary>details</summary>
+                        {alert.detail}
+                      </details>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1029,7 +1047,7 @@ function App() {
             <img src="/favicon.ico" className="titlebar-logo-img" alt="" />
             <span>shows</span>
           </div>
-          <div className="titlebar-title">{status.playlist ? `shows — ${status.playlist}` : 'shows'}</div>
+          <div className="titlebar-title">shows</div>
           <div className="titlebar-actions">
             <button className="titlebar-btn min-btn" onClick={() => void runControl(minimizeWindow)} title="Minimize">
               <svg viewBox="0 0 10 10"><path d="M0 5h10v1H0z" fill="currentColor" /></svg>
@@ -1059,7 +1077,7 @@ function App() {
         {...surfaceDragProps}
       />
       <VolumeOsd volume={volOsd} />
-      {unopened ? <WontOpen episode={unopened} /> : <CopyWait fileCopy={status.file_copy} />}
+      {unopened ? <WontOpen episode={unopened} nameShown={nameShown} /> : <CopyWait fileCopy={status.file_copy} nameShown={nameShown} />}
       {(lead?.standing === 'offline' || lead?.apart) && !homePrompt && (!controlsIdle || lead.apart) && (
         <div className="home-pill">
           <span>{lead.apart ? 'Another device took over while this one was cut off' : 'Offline'}</span>
@@ -1125,6 +1143,8 @@ function App() {
         status={status}
         pos={pos}
         roundActive={roundActive}
+        nameShown={nameShown}
+        onToggleName={() => runCommand('name')}
         timeShown={timeShown}
         roundShown={roundOnScreen}
         onToggleRound={() => runCommand('round')}
@@ -1398,15 +1418,16 @@ function HomeQuestion({ prompt, device, onClose, onTakeOver, onAskOffline, onOff
   );
 }
 
-function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
+function CopyWait({ fileCopy, nameShown }: { fileCopy: Status['file_copy']; nameShown: boolean }) {
   const waiting = fileCopy?.waiting;
   if (!waiting) return null;
   const copying = fileCopy?.copying ?? null;
   const own = copying && copying.episode_id === waiting.episode_id ? copying : null;
+  const name = nameShown ? waiting.show_name : 'the episode';
   let title: string;
   let detail: string;
   if (own) {
-    title = `Copying ${waiting.show_name}`;
+    title = `Copying ${name}`;
     detail = [
       `${formatBytes(own.copied_bytes)} of ${formatBytes(own.total_bytes)}`,
       own.bytes_per_sec > 0 ? `${formatBytes(own.bytes_per_sec)}/s` : null,
@@ -1415,13 +1436,13 @@ function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
       .filter(Boolean)
       .join(' · ');
   } else if (waiting.problem) {
-    title = `Can't copy ${waiting.show_name} from the NAS`;
+    title = `Can't copy ${name} from the NAS`;
     detail = `${waiting.problem}. Trying again every 10 seconds; skip to play the next episode meanwhile.`;
   } else if (copying) {
-    title = `Waiting to copy ${waiting.show_name}`;
-    detail = `${copying.show_name} is finishing its copy first (${copyPercent(copying)}%)`;
+    title = `Waiting to copy ${name}`;
+    detail = `${nameShown ? copying.show_name : 'Another episode'} is finishing its copy first (${copyPercent(copying)}%)`;
   } else {
-    title = `Copying ${waiting.show_name}`;
+    title = `Copying ${name}`;
     detail = 'starting';
   }
   return (
@@ -1438,19 +1459,19 @@ function CopyWait({ fileCopy }: { fileCopy: Status['file_copy'] }) {
 }
 
 // Playback stopped: over the whole picture, so it can't be missed.
-function WontOpen({ episode }: { episode: NonNullable<Status['unopened']> }) {
+function WontOpen({ episode, nameShown }: { episode: NonNullable<Status['unopened']>; nameShown: boolean }) {
   const gone = episode.gone > 0;
   return (
     <div className="stopped" role="alert">
       <div className="stopped-title">
         {gone ? 'Downloaded file is gone' : "Episode won't open"}
       </div>
-      <div className="stopped-show">{episode.show_name}</div>
+      {nameShown && <div className="stopped-show">{episode.show_name}</div>}
       <div>{episode.reason}.</div>
       {episode.gone > 1 && <div>{episode.gone} of this round's downloaded episodes are gone.</div>}
-      <div className="stopped-path">{episode.local_path}</div>
+      {nameShown && <div className="stopped-path">{episode.local_path}</div>}
       <div>
-        Playback stopped here. Play {gone ? 'gets it from the NAS again' : 'tries it again'}; N moves on and leaves it unwatched.
+        Playback stopped here. Play {gone ? 'gets it from the NAS again' : 'tries it again'}; N moves on and leaves it unwatched{nameShown ? '' : '; W says which episode'}.
       </div>
     </div>
   );
@@ -1469,6 +1490,8 @@ function BottomControlBar({
   status,
   pos,
   roundActive,
+  nameShown,
+  onToggleName,
   timeShown,
   roundShown,
   onToggleRound,
@@ -1494,6 +1517,8 @@ function BottomControlBar({
   status: Status;
   pos: number;
   roundActive: boolean;
+  nameShown: boolean;
+  onToggleName: () => void;
   timeShown: boolean;
   roundShown: boolean;
   onToggleRound: () => void;
@@ -1552,9 +1577,6 @@ function BottomControlBar({
   const currentEntry =
     round.length > 0 && pos >= 0 && pos < round.length ? round[pos] : null;
   const nowPlayingState = displayPaused ? 'paused' : isMuted ? 'muted' : null;
-  const nowPlayingText = currentEntry
-    ? `${nowPlayingState ? `${nowPlayingState} - ` : ''}${currentEntry.show_name}`
-    : status.message || '—';
 
   const ccActive = pb ? pb.sid !== 'no' && pb.sid != null : false;
   // Optimistic intent (echoed-state-independent) so the pin button highlights
@@ -1571,6 +1593,23 @@ function BottomControlBar({
     onResize();
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // The show and its playlist only when asked for; until then, the way to ask.
+  const nowPlaying = !currentEntry ? (
+    <div className="display-now-playing">{status.message || '—'}</div>
+  ) : (
+    <>
+      {nameShown && status.playlist && <div className="hud-playlist">{status.playlist}</div>}
+      <button
+        className="display-now-playing"
+        onClick={onToggleName}
+        title={nameShown ? "Hide What's Playing (w)" : "Show What's Playing (w)"}
+      >
+        {nowPlayingState && `${nowPlayingState} - `}
+        {nameShown ? currentEntry.show_name : "what's playing? (w)"}
+      </button>
+    </>
+  );
 
   const renderScrub = (compact: boolean) => (
     <div className={`scrub-container${compact ? ' mini-scrub-container' : ''}`}>
@@ -1601,6 +1640,7 @@ function BottomControlBar({
         onPointerCancel={() => onPointerActiveChange(false)}
         onWheel={onVolumeWheel}
       >
+        {nameShown && <div className="mini-now-playing">{nowPlaying}</div>}
         {timeShown && renderScrub(true)}
 
         <div className="mini-controls-row">
@@ -1705,16 +1745,7 @@ function BottomControlBar({
         {/* Left: Info digital display */}
         <div className="controls-group left-display">
           <div className="hud-display">
-            <div className="hud-status">
-              {status.playlist && (
-                <span className="hud-playlist" style={{ fontSize: '10px', color: 'var(--fg-dim)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  {status.playlist}
-                </span>
-              )}
-            </div>
-            <div className="display-now-playing" title={nowPlayingText}>
-              {nowPlayingText}
-            </div>
+            {nowPlaying}
             {pb && !pb.paused && (pb.core_idle || pb.paused_for_cache) && (
               <div className="hud-buffering" style={{ fontSize: '10px', color: 'var(--fg-dim)', marginLeft: '12px', animation: 'pulse 1s infinite' }}>
                 BUFFERING
@@ -2592,6 +2623,7 @@ function SettingsPanel({
   overviewContent: React.ReactNode;
 }) {
   const [switchingTo, setSwitchingTo] = useState<string | null>(null);
+  const [playlistsShown, setPlaylistsShown] = useState(false);
   const playlists = status.playlists ?? [];
 
   const handleSelectPlaylist = (playlist: string) => {
@@ -2654,7 +2686,10 @@ function SettingsPanel({
           <>
             <h3>playlist</h3>
             <nav className="settings-nav playlist-nav" aria-label="Playlists">
-              {playlists.map((p) => (
+              <button className="nav-btn" aria-expanded={playlistsShown} onClick={() => setPlaylistsShown((v) => !v)}>
+                {playlistsShown ? 'hide' : 'choose'}
+              </button>
+              {playlistsShown && playlists.map((p) => (
                 <button
                   key={p}
                   aria-current={p === status.playlist ? 'true' : undefined}

@@ -1723,12 +1723,9 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
         let text = |key: &str| unopened.get(key).and_then(Value::as_str).unwrap_or("");
         let gone = unopened.get("gone").and_then(Value::as_u64).unwrap_or(0);
         let (title, play) = match gone {
-            0 => (
-                format!("{} won't open", text("show_name")),
-                "Play tries it again",
-            ),
+            0 => ("An episode won't open", "Play tries it again"),
             _ => (
-                format!("{}: the downloaded file is gone", text("show_name")),
+                "The downloaded file is gone",
                 "Play gets it from the NAS again",
             ),
         };
@@ -1736,11 +1733,12 @@ fn status_alerts(status: &serde_json::Map<String, Value>) -> Value {
             0 | 1 => String::new(),
             n => format!("{n} of this round's downloaded episodes are gone. "),
         };
+        // Only the detail names the show: the overlay keeps it closed until asked.
         alerts.push(json!({
             "level": "danger",
             "title": title,
             "message": format!("{}. {others}Playback stopped here: {play}, Skip moves on and leaves it unwatched.", text("reason")),
-            "detail": format!("{}\n{}", text("local_path"), text("source_path")),
+            "detail": format!("{}\n{}\n{}", text("show_name"), text("local_path"), text("source_path")),
         }));
     }
     if let Some(file_sync) = status.get("file_sync").and_then(Value::as_object)
@@ -2474,12 +2472,13 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
             }
         }
 
-        /// The first alert's title, once it is one of `ending` and not `but`.
+        /// The first alert's detail, once its title ends so and it is not `but`.
         fn alert(&self, ending: &str, but: &str) -> String {
             self.until(ending, || {
                 let status = self.server.status.lock().unwrap().clone();
-                let title = status_alerts(&status)[0]["title"].as_str()?.to_string();
-                (title.ends_with(ending) && title != but).then_some(title)
+                let alert = &status_alerts(&status)[0];
+                let detail = alert["detail"].as_str()?.to_string();
+                (alert["title"].as_str()?.ends_with(ending) && detail != but).then_some(detail)
             })
         }
 
@@ -2535,7 +2534,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
 
         std::fs::remove_dir_all(dir.path().join("watching")).unwrap();
         let app = App::open(dir.path());
-        let first = app.alert("the downloaded file is gone", "");
+        let first = app.alert("downloaded file is gone", "");
         assert!(!app.plays(), "stopped, though the NAS has it");
         app.until("it is paused, so Play plays", || {
             app.player.paused().then_some(())
@@ -2543,7 +2542,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         assert!(copies.iter().all(|c| !c.exists()), "and not fetched again");
         // The next is gone too, so moving on stops there.
         app.runner.skip();
-        app.alert("the downloaded file is gone", &first);
+        app.alert("downloaded file is gone", &first);
         assert!(!app.plays());
         // Play is a person's word to get this one back.
         app.runner.play();
@@ -2567,7 +2566,7 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         let mut status = StatusPatch::unopened(Some(&wont_open())).fields;
         let alerts = status_alerts(&status);
         assert_eq!(alerts[0]["level"], "danger");
-        assert_eq!(alerts[0]["title"], "Narcos won't open");
+        assert_eq!(alerts[0]["title"], "An episode won't open");
         assert!(
             alerts[0]["message"]
                 .as_str()
@@ -2580,13 +2579,15 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
                 .unwrap()
                 .contains("/nas/e1.mkv")
         );
+        assert!(alerts[0]["detail"].as_str().unwrap().contains("Narcos"));
+        assert!(!alerts[0]["message"].as_str().unwrap().contains("Narcos"));
         let gone = Unopened {
             gone: 3,
             ..wont_open()
         };
         status.extend(StatusPatch::unopened(Some(&gone)).fields);
         let alert = &status_alerts(&status)[0];
-        assert_eq!(alert["title"], "Narcos: the downloaded file is gone");
+        assert_eq!(alert["title"], "The downloaded file is gone");
         assert!(
             alert["message"]
                 .as_str()

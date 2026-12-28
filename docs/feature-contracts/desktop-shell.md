@@ -180,12 +180,15 @@ until the first frame's params are known. Windowed mode keeps free resizing.
 
 Nelson, 2026-12-27: "unless im deliberately opting in, i don't want to see what
 part of a round I'm in, and I don't want to see how much progress the show is
-at". The player helps a person stop predicting, so it never volunteers how long
-an episode is, how much is left, where the round stands or what comes next. Each
-stays one deliberate press away:
+at". The same day, of the show's and the playlist's names: "i want both of that
+obfuscated until the user explicitly opts in". The player helps a person stop predicting, so it never volunteers what is
+playing, how long an episode is, how much is left, where the round stands or what
+comes next. Each stays one deliberate press away:
 
 | What | Asked for with | Goes away |
 | --- | --- | --- |
+| The show's name and its playlist | `w`, or the bar's "what's playing?" | with the controls, or `w` |
+| The playlists | the menu's "choose" | with the menu |
 | The episode's time, length and scrub bar | `t` | with the controls, or `t` |
 | The round: position, queue, what just finished | `r`, the bar's round button, or the menu's "show the round" | with the menu, or `r` |
 | A show's episodes and history | its buttons on the show's page | with the menu |
@@ -199,7 +202,11 @@ stays one deliberate press away:
   spoilers"), and the palette lists the round's other shows by name, not in the
   order they will play.
 - Trouble that needs a person (a stopped episode, a copy being waited for, an
-  alert, which spot to keep after playing offline) still shows itself.
+  alert, which spot to keep after playing offline) still shows itself. A copy, a
+  stopped episode and an alert say what is wrong without naming the show: `w`, or
+  the alert's details, does.
+- Nothing outside the window names it either: the title bar says "shows", and the
+  audio stream is titled "Shows" in the desktop's volume mixer (mpv's `title`).
 
 ## Controls visibility — single owner
 
@@ -217,7 +224,7 @@ hide disabled) while any of these hold:
 - the pointer is down on the controls (scrubbing),
 - the pointer is hovering the controls.
 
-The now-playing HUD, which names the show and not its place in the round, and the
+The now-playing HUD, which names the show when asked and never its place in the round, and the
 current queue marker are bound to the active round entry
 (`phase == "playing"`, `round`, `round_pos`), not to whether the playback clock
 is advancing. Pause and mute may annotate the label, but they do not clear the

@@ -12,7 +12,8 @@ export type CommandState = {
   fullscreen: boolean;
   maximized: boolean;
   dashboardOpen: boolean;
-  // Both stay hidden until a person asks (desktop-shell.md, "Information on request").
+  // All stay hidden until a person asks (desktop-shell.md, "Information on request").
+  nameShown: boolean;
   timeShown: boolean;
   roundShown: boolean;
   databaseReachable: boolean;
@@ -46,6 +47,7 @@ const SHORTCUTS: {id: string; keys: string[]; label: string}[] = [
   {id: 'captions', keys: ['c'], label: 'c'},
   {id: 'fullscreen', keys: ['f'], label: 'f'},
   {id: 'pin', keys: ['i'], label: 'i'},
+  {id: 'name', keys: ['w'], label: 'w'},
   {id: 'time', keys: ['t'], label: 't'},
   {id: 'round', keys: ['r'], label: 'r'},
   {id: 'dashboard', keys: ['Tab'], label: 'Tab'},
@@ -94,6 +96,12 @@ export function paletteCommands(s: CommandState): Command[] {
     {id: 'fullscreen', name: s.fullscreen ? 'Exit fullscreen' : 'Fullscreen', description: 'Fill the screen with the video'},
     {id: 'pin', name: s.onTop ? 'Stop staying on top' : 'Stay on top', description: 'Keep the window above other windows'},
     {id: 'dashboard', name: s.dashboardOpen ? 'Hide menu' : 'Show menu', description: 'Playlists, library, stats and settings'},
+    {
+      id: 'name',
+      name: s.nameShown ? "Hide what's playing" : "Show what's playing",
+      description: 'The show and its playlist',
+      unavailable: round,
+    },
     {
       id: 'time',
       name: s.timeShown ? 'Hide the time' : 'Show the time',

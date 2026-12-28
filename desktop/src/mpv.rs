@@ -282,6 +282,9 @@ impl Handle {
         // empty room never plays on its own.
         h.set_option("pause", "yes");
         h.set_option("keep-open", "no");
+        // The desktop's volume mixer shows this for the audio stream; mpv's own
+        // default is the file's name, which says what is playing.
+        h.set_option("title", "Shows");
         h.set_option(
             "hwdec",
             if cfg!(windows) {
