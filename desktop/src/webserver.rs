@@ -1531,21 +1531,21 @@ struct StatusSubscriberState {
     next: Option<String>,
 }
 
-/// A >1 KiB SSE comment used purely to force a socket flush. tiny_http buffers
-/// the response in a 1024-byte `BufWriter` and never flushes a streaming body
-/// (`raw_print` "does not flush the writer"), so a sub-1 KiB frame sits unsent
-/// until enough following bytes overflow the buffer — which, on an idle stream,
-/// may be never (e.g. unpin while the video is paused: no playback frames
-/// follow, the overlay never sees the change, the titlebar never returns).
-/// Writing this oversized comment right after a frame overflows the buffer and
-/// pushes the frame to the socket at once. Clients ignore lines starting ':'.
+/// An SSE comment that pushes the frame before it out to the socket. tiny_http never
+/// flushes a streaming body: it holds back whatever doesn't fill a chunk of 8 KiB, and
+/// then up to 1 KiB of what it wrote. So on a feed gone idle (a pause, an unpin) the end
+/// of the last frame, and with it the whole frame, would wait for the next one, and one
+/// that follows another player would hear every position a frame late. This is as long as
+/// both together. Clients ignore lines starting ':'.
 fn flush_comment() -> Vec<u8> {
-    let mut v = Vec::with_capacity(1203);
-    v.push(b':');
-    v.resize(1201, b' ');
+    let mut v = vec![b' '; HELD_BACK + 1];
+    v[0] = b':';
     v.extend_from_slice(b"\n\n");
     v
 }
+
+/// The most tiny_http keeps of a streaming body: a chunk and its writer's buffer.
+const HELD_BACK: usize = 8192 + 1024;
 
 struct StatusStream {
     subscriber: Arc<StatusSubscriber>,
@@ -2237,12 +2237,47 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
         assert_eq!(&buf, b"latest");
     }
 
+    /// Over a real connection: a frame of any length is whole at the other end though
+    /// nothing follows it.
+    #[test]
+    fn the_last_frame_before_a_pause_arrives_at_once() {
+        use std::io::{BufRead, BufReader, Write};
+        for length in [100, 5_000, 8_000, 8_484, 9_500, 20_000] {
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let address = server.server_addr().to_ip().unwrap();
+            let events = Arc::new(StatusBroadcaster::default());
+            let feed = events.clone();
+            std::thread::spawn(move || {
+                let reader = feed.subscribe(format!("data: {}\n\n", "x".repeat(length)));
+                let request = server.recv().unwrap();
+                let _ = request.respond(
+                    Response::new(StatusCode(200), vec![], reader, None, None)
+                        .with_chunked_threshold(0),
+                );
+            });
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(socket, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut got = 0;
+            for line in BufReader::new(socket).lines() {
+                let line = line.unwrap_or_else(|e| panic!("{length}: only {got} arrived: {e}"));
+                got += line.matches('x').count();
+                if got == length {
+                    break;
+                }
+            }
+            assert_eq!(got, length);
+        }
+    }
+
     #[test]
     fn status_stream_flushes_idle_frame_with_oversized_comment() {
         // Regression for the "titlebar never returns on unpin while paused" bug:
-        // tiny_http's 1024-byte BufWriter holds a frame unsent until following
+        // tiny_http holds a frame unsent until following
         // bytes overflow it. When the stream would otherwise idle after a frame,
-        // the reader emits a >1 KiB comment that forces that frame to the socket.
+        // the reader emits a longer comment that forces that frame to the socket.
         let hub = StatusBroadcaster::default();
         let mut stream = hub.subscribe("frame".to_string());
         let mut frame = [0; 5];
@@ -2251,8 +2286,8 @@ RXcElwx4NzzIjreNOTuPo860Vm9cKijgXPCxamwY+f4Lt32uD/NqurAW
 
         let flush = flush_comment();
         assert!(
-            flush.len() > 1024,
-            "comment must exceed the 1024-byte BufWriter"
+            flush.len() > HELD_BACK,
+            "comment must exceed what tiny_http holds back"
         );
         assert!(flush.starts_with(b":") && flush.ends_with(b"\n\n"));
         let mut buf = vec![0u8; flush.len()];
