@@ -176,6 +176,31 @@ until the first frame's params are known. Windowed mode keeps free resizing.
 - **info** shows the repo link, version and build time CI stamped, the running
   executable's path and the local checkout, from `GET /info` (loopback only).
 
+## Information on request
+
+Nelson, 2026-12-27: "unless im deliberately opting in, i don't want to see what
+part of a round I'm in, and I don't want to see how much progress the show is
+at". The player helps a person stop predicting, so it never volunteers how long
+an episode is, how much is left, where the round stands or what comes next. Each
+stays one deliberate press away:
+
+| What | Asked for with | Goes away |
+| --- | --- | --- |
+| The episode's time, length and scrub bar | `t` | with the controls, or `t` |
+| The round: position, queue, what just finished | `r`, the bar's round button, or the menu's "show the round" | with the menu, or `r` |
+| A show's episodes and history | its buttons on the show's page | with the menu |
+| Stats, the next round | their tabs in the menu | with the menu |
+
+- Moving the pointer reveals the controls without any of these. `Tab` opens the
+  menu without any of these; seeing the round takes another press.
+- Asking for one shows only that one.
+- Nothing asked for is remembered: the next look starts hidden.
+- No count is offered on a button that would show it (`docs/library.md`, "No
+  spoilers"), and the palette lists the round's other shows by name, not in the
+  order they will play.
+- Trouble that needs a person (a stopped episode, a copy being waited for, an
+  alert, which spot to keep after playing offline) still shows itself.
+
 ## Controls visibility — single owner
 
 The overlay owns exactly one visible/hidden state and one idle timer. No native
@@ -192,7 +217,8 @@ hide disabled) while any of these hold:
 - the pointer is down on the controls (scrubbing),
 - the pointer is hovering the controls.
 
-The now-playing HUD and current queue marker are bound to the active round entry
+The now-playing HUD, which names the show and not its place in the round, and the
+current queue marker are bound to the active round entry
 (`phase == "playing"`, `round`, `round_pos`), not to whether the playback clock
 is advancing. Pause and mute may annotate the label, but they do not clear the
 current episode or disable round controls such as previous, skip, and defer.

@@ -13,6 +13,8 @@ const playing = {
   fullscreen: false,
   maximized: false,
   dashboardOpen: false,
+  timeShown: false,
+  roundShown: false,
   databaseReachable: true,
   waitingForHome: false,
   playlist: 'nelson',
@@ -24,7 +26,7 @@ const playing = {
   pos: 0,
 };
 
-const KEYS = [' ', 'n', 'p', 'd', 'ArrowLeft', 'j', 'ArrowRight', 'l', 'ArrowUp', 'ArrowDown', 'c', 'f', 'i', 'Tab', 'Escape'];
+const KEYS = [' ', 'n', 'p', 'd', 'ArrowLeft', 'j', 'ArrowRight', 'l', 'ArrowUp', 'ArrowDown', 'c', 'f', 'i', 't', 'r', 'Tab', 'Escape'];
 
 test('every shortcut runs a command the palette lists with that key', () => {
   for (const dashboardOpen of [false, true]) {
@@ -81,7 +83,19 @@ test('names follow the current state', () => {
   assert.equal(name('pin'), 'Stop staying on top');
   assert.equal(name('fullscreen'), 'Exit fullscreen');
   assert.equal(name('captions'), 'Turn captions off');
-  assert.equal(name('dashboard'), 'Hide dashboard');
+  assert.equal(name('dashboard'), 'Hide menu');
+});
+
+test('the time and the round are their own commands, off until asked for', () => {
+  const names = (state) => paletteCommands(state).filter((c) => c.id === 'time' || c.id === 'round').map((c) => c.name);
+  assert.deepEqual(names(playing), ['Show the time', 'Show the round']);
+  assert.deepEqual(names({...playing, timeShown: true, roundShown: true}), ['Hide the time', 'Hide the round']);
+});
+
+test("the palette lists the round's shows by name, not in the order they will play", () => {
+  const round = ['Now', 'Zulu', 'alpha', 'Mike'].map((show_name) => ({show_id: show_name, show_name}));
+  const shows = paletteCommands({...playing, round, pos: 0}).filter((c) => c.id.startsWith('show:')).map((c) => c.id);
+  assert.deepEqual(shows, ['show:alpha', 'show:Mike', 'show:Zulu']);
 });
 
 test('other playlists and the rest of the round are commands', () => {

@@ -63,6 +63,8 @@ const VOLUME_MIN = 0;
 const VOLUME_MAX = 130;
 const VOLUME_STEP = 5;
 const CONTROLS_IDLE_MS = 2000;
+// How long the time stays up when its key is pressed and the pointer is still.
+const TIME_SHOWN_MS = 4000;
 const PIN_ACK_TIMEOUT_MS = 1500;
 
 function clampVolume(volume: number): number {
@@ -82,11 +84,11 @@ function normalizeWheelDelta(delta: number, deltaMode: number): number {
 }
 
 // Qt build: the overlay composites ON TOP of live mpv video. The UI is
-// adaptive — an always-on control bar (phase + now-playing + pause/skip),
-// plus the full dashboard (sidebar + queue + history + status). The
-// dashboard shows automatically when NOT playing; during playback it's
-// hidden so the video is visible, but the `v`/Tab key (or the "show list"
-// button) toggles it back on over the video.
+// adaptive — a control bar (now-playing + pause/skip) plus the menu
+// (playlists, library, stats, settings), which shows automatically when NOT
+// playing and on Tab over the video. The episode's time (`t`) and the round
+// (`r`) appear only when asked for: "Information on request" in
+// docs/feature-contracts/desktop-shell.md.
 
 function relTime(iso: string): string {
   const d = new Date(iso);
@@ -120,6 +122,8 @@ function currentPos(status: Status): number {
   return status.round_pos;
 }
 
+type MenuTab = 'overview' | 'stats' | 'library' | 'add_show' | 'next_round' | 'general' | 'appearance';
+
 function App() {
   const [status, setStatus] = useState<Status>({
     phase: 'initializing',
@@ -134,6 +138,11 @@ function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState<ShowDetailsResponse | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [menuTab, setMenuTab] = useState<MenuTab>('overview');
+  // What a person has asked to see, for as long as they are looking. Neither is
+  // remembered: see "Information on request" in desktop-shell.md.
+  const [timeShown, setTimeShown] = useState(false);
+  const [roundShown, setRoundShown] = useState(false);
   const [palette, setPalette] = useState<{anchor: PaletteAnchor; from: HTMLInputElement | HTMLTextAreaElement | null} | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const [stats, setStats] = useState<Stats | null>(null);
@@ -649,6 +658,19 @@ function App() {
   const playingByShow = new Set((status.round ?? []).map((r) => r.show_id));
   const roundActive = status.phase === 'playing';
   const overlayVisible = !roundActive || showSettings;
+  // The time goes with the controls, and everything asked for goes with the menu.
+  useEffect(() => {
+    if (controlsIdle) setTimeShown(false);
+  }, [controlsIdle]);
+  useEffect(() => {
+    if (overlayVisible) return;
+    setTimeShown(false);
+    setRoundShown(false);
+    setSelected(null);
+    setMenuTab('overview');
+  }, [overlayVisible]);
+  // Shown and on screen, not behind another tab or a show.
+  const roundOnScreen = overlayVisible && roundShown && menuTab === 'overview' && !selected;
   const round = status.round ?? [];
   const pos = currentPos(status);
   const selectedShow = shows.find((s) => s.id === selected) ?? null;
@@ -674,6 +696,8 @@ function App() {
     fullscreen: !!status.window_fullscreen,
     maximized: !!status.window_maximized,
     dashboardOpen: showSettings,
+    timeShown,
+    roundShown: roundOnScreen,
     databaseReachable: status.database?.reachable ?? false,
     waitingForHome: status.lead?.standing === 'offline' || !!status.lead?.apart,
     playlist: status.playlist,
@@ -744,6 +768,22 @@ function App() {
         break;
       case 'pin':
         togglePin();
+        break;
+      case 'time':
+        setTimeShown(!timeShown);
+        if (!timeShown) {
+          setControlsIdle(false);
+          const advancing = roundActive && !displayPaused && !unopened;
+          if (advancing && !showSettings && !controlsHovered && !controlsPointerDown) armControlsIdle(TIME_SHOWN_MS);
+        }
+        break;
+      case 'round':
+        setRoundShown(!roundOnScreen);
+        if (!roundOnScreen) {
+          setSelected(null);
+          setMenuTab('overview');
+          if (roundActive) setShowSettings(true);
+        }
         break;
       case 'dashboard':
         setShowSettings((v) => !v);
@@ -883,6 +923,7 @@ function App() {
     <>
       {selectedShow && showDetails ? (
         <ShowOverview
+          key={selectedShow.id}
           show={selectedShow}
           details={showDetails}
           onClose={() => setSelected(null)}
@@ -928,14 +969,19 @@ function App() {
               </div>
             </div>
           )}
-          <Queue
+          <div style={{ marginBottom: 32 }}>
+            <button className="gb" aria-expanded={roundShown} onClick={() => runCommand('round')}>
+              {roundShown ? 'hide the round' : 'show the round'} (r)
+            </button>
+          </div>
+          {roundShown && <Queue
             round={round}
             pos={pos}
             watched={status.round_watched}
             fileSync={status.file_sync}
             fileCopy={status.file_copy}
             onSelectShow={setSelected}
-          />
+          />}
           {round.length === 0 && (
             <div className="section">
               <h3>status</h3>
@@ -947,7 +993,7 @@ function App() {
               )}
             </div>
           )}
-          {status.last_advance?.removed_shows && status.last_advance.removed_shows.length > 0 && (
+          {roundShown && status.last_advance?.removed_shows && status.last_advance.removed_shows.length > 0 && (
             <div className="section">
               <h3>just finished</h3>
               <table className="runs">
@@ -1060,7 +1106,9 @@ function App() {
               refreshShows={refreshShows}
               removeShow={removeShow}
               onToast={showControlToast}
-              overviewHeader={overviewHeader}
+              activeTab={menuTab}
+              setActiveTab={setMenuTab}
+              overviewHeader={roundShown ? overviewHeader : null}
               overviewContent={overviewContent}
             />
           </main>
@@ -1077,10 +1125,9 @@ function App() {
         status={status}
         pos={pos}
         roundActive={roundActive}
-        viewing={showSettings}
-        onToggleView={() => {
-          setShowSettings((v) => !v);
-        }}
+        timeShown={timeShown}
+        roundShown={roundOnScreen}
+        onToggleRound={() => runCommand('round')}
         viewingSettings={showSettings}
         onToggleSettings={() => {
           setShowSettings((v) => !v);
@@ -1422,8 +1469,9 @@ function BottomControlBar({
   status,
   pos,
   roundActive,
-  viewing,
-  onToggleView,
+  timeShown,
+  roundShown,
+  onToggleRound,
   viewingSettings,
   onToggleSettings,
   controlsIdle,
@@ -1446,8 +1494,9 @@ function BottomControlBar({
   status: Status;
   pos: number;
   roundActive: boolean;
-  viewing: boolean;
-  onToggleView: () => void;
+  timeShown: boolean;
+  roundShown: boolean;
+  onToggleRound: () => void;
   viewingSettings: boolean;
   onToggleSettings: () => void;
   controlsIdle: boolean;
@@ -1504,7 +1553,7 @@ function BottomControlBar({
     round.length > 0 && pos >= 0 && pos < round.length ? round[pos] : null;
   const nowPlayingState = displayPaused ? 'paused' : isMuted ? 'muted' : null;
   const nowPlayingText = currentEntry
-    ? `${nowPlayingState ? `${nowPlayingState} - ` : ''}${currentEntry.show_name}   (${pos + 1}/${round.length})`
+    ? `${nowPlayingState ? `${nowPlayingState} - ` : ''}${currentEntry.show_name}`
     : status.message || '—';
 
   const ccActive = pb ? pb.sid !== 'no' && pb.sid != null : false;
@@ -1525,7 +1574,7 @@ function BottomControlBar({
 
   const renderScrub = (compact: boolean) => (
     <div className={`scrub-container${compact ? ' mini-scrub-container' : ''}`}>
-      {!compact && <span className="time-display">{pb ? fmtTime(pb.time_pos) : '--:--'}</span>}
+      <span className="time-display">{pb ? fmtTime(pb.time_pos) : '--:--'}</span>
       <div
         className={`scrub-bar${!pb ? ' disabled' : ''}`}
         onClick={(e) => {
@@ -1537,7 +1586,7 @@ function BottomControlBar({
         <div className="scrub-fill" style={{ width: `${pct}%` }} />
         <div className="scrub-handle" style={{ left: `${pct}%` }} />
       </div>
-      {!compact && <span className="time-display">{pb ? fmtTime(pb.duration) : '--:--'}</span>}
+      <span className="time-display">{pb ? fmtTime(pb.duration) : '--:--'}</span>
     </div>
   );
 
@@ -1552,7 +1601,7 @@ function BottomControlBar({
         onPointerCancel={() => onPointerActiveChange(false)}
         onWheel={onVolumeWheel}
       >
-        {renderScrub(true)}
+        {timeShown && renderScrub(true)}
 
         <div className="mini-controls-row">
           <button
@@ -1648,8 +1697,8 @@ function BottomControlBar({
       onPointerCancel={() => onPointerActiveChange(false)}
       onWheel={onVolumeWheel}
     >
-      {/* 1. Scrub Container */}
-      {renderScrub(false)}
+      {/* 1. The time and scrub bar, only when asked for */}
+      {timeShown && renderScrub(false)}
 
       {/* 2. Controls Row */}
       <div className="controls-row">
@@ -1799,9 +1848,9 @@ function BottomControlBar({
 
           {roundActive && (
             <button
-              className={`control-btn playlist-btn${viewing && !viewingSettings ? ' active' : ''}`}
-              onClick={onToggleView}
-              title="Toggle Playlist (v / Tab)"
+              className={`control-btn playlist-btn${roundShown ? ' active' : ''}`}
+              onClick={onToggleRound}
+              title={roundShown ? 'Hide the Round (r)' : 'Show the Round (r)'}
             >
               <PlaylistIcon />
             </button>
@@ -1810,7 +1859,7 @@ function BottomControlBar({
           <button
             className={`control-btn settings-btn${viewingSettings ? ' active' : ''}`}
             onClick={onToggleSettings}
-            title="Settings & Library Management"
+            title="Menu (Tab)"
           >
             <SettingsIcon />
           </button>
@@ -1843,7 +1892,7 @@ function BottomControlBar({
   );
 }
 
-// Flat "now playing / up next" queue. Entries are in play order; the current
+// Flat "now playing / up next" queue, shown only when asked for. Entries are in play order; the current
 // one is marked, earlier ones are done, later ones are what's next.
 function Queue({
   round,
@@ -1916,7 +1965,9 @@ function ShowOverview({
   playlists: string[];
   onMove: (playlist: string) => void;
 }) {
-  const [view, setView] = useState<'all' | 'previous' | 'upcoming' | 'history'>('all');
+  // Episodes wait for a press, and no count is offered before one: how many a
+  // show has is a spoiler (docs/library.md).
+  const [view, setView] = useState<'all' | 'previous' | 'upcoming' | 'history' | null>(null);
   const [moveTo, setMoveTo] = useState('');
   const target = moveTo.trim();
 
@@ -1981,16 +2032,16 @@ function ShowOverview({
 
         <div style={{ display: 'flex', gap: '8px' }}>
           <button className="gb" style={{ opacity: view === 'all' ? 1 : 0.5 }} onClick={() => setView('all')}>
-            all episodes ({details.all_episodes.length})
+            all episodes
           </button>
           <button className="gb" style={{ opacity: view === 'previous' ? 1 : 0.5 }} onClick={() => setView('previous')}>
-            previous episodes ({details.previous_episodes.length})
+            previous episodes
           </button>
           <button className="gb" style={{ opacity: view === 'upcoming' ? 1 : 0.5 }} onClick={() => setView('upcoming')}>
-            upcoming episodes ({details.upcoming_episodes.length})
+            upcoming episodes
           </button>
           <button className="gb" style={{ opacity: view === 'history' ? 1 : 0.5 }} onClick={() => setView('history')}>
-            history ({details.history.length})
+            history
           </button>
         </div>
       </div>
@@ -2020,7 +2071,7 @@ function ShowOverview({
         </>
       )}
 
-      {view !== 'history' && (
+      {view !== null && view !== 'history' && (
         <>
           {view === 'all' && details.all_episodes.length === 0 && <div className="empty">no episodes found.</div>}
           {view === 'previous' && details.previous_episodes.length === 0 && <div className="empty">no previous episodes.</div>}
@@ -2522,6 +2573,8 @@ function SettingsPanel({
   refreshShows,
   removeShow,
   onToast,
+  activeTab,
+  setActiveTab,
   overviewHeader,
   overviewContent,
 }: {
@@ -2533,10 +2586,11 @@ function SettingsPanel({
   refreshShows: () => void;
   removeShow: (id: string) => void | Promise<void>;
   onToast: (message: string, level?: 'info' | 'danger') => void;
+  activeTab: MenuTab;
+  setActiveTab: (tab: MenuTab) => void;
   overviewHeader: React.ReactNode;
   overviewContent: React.ReactNode;
 }) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'stats' | 'library' | 'add_show' | 'next_round' | 'general' | 'appearance'>('overview');
   const [switchingTo, setSwitchingTo] = useState<string | null>(null);
   const playlists = status.playlists ?? [];
 

@@ -12,6 +12,9 @@ export type CommandState = {
   fullscreen: boolean;
   maximized: boolean;
   dashboardOpen: boolean;
+  // Both stay hidden until a person asks (desktop-shell.md, "Information on request").
+  timeShown: boolean;
+  roundShown: boolean;
   databaseReachable: boolean;
   // Playing on its own by choice, or holding what was watched while cut off.
   waitingForHome: boolean;
@@ -43,6 +46,8 @@ const SHORTCUTS: {id: string; keys: string[]; label: string}[] = [
   {id: 'captions', keys: ['c'], label: 'c'},
   {id: 'fullscreen', keys: ['f'], label: 'f'},
   {id: 'pin', keys: ['i'], label: 'i'},
+  {id: 'time', keys: ['t'], label: 't'},
+  {id: 'round', keys: ['r'], label: 'r'},
   {id: 'dashboard', keys: ['Tab'], label: 'Tab'},
   {id: 'hide-dashboard', keys: ['Escape'], label: 'Esc'},
 ];
@@ -88,7 +93,14 @@ export function paletteCommands(s: CommandState): Command[] {
     },
     {id: 'fullscreen', name: s.fullscreen ? 'Exit fullscreen' : 'Fullscreen', description: 'Fill the screen with the video'},
     {id: 'pin', name: s.onTop ? 'Stop staying on top' : 'Stay on top', description: 'Keep the window above other windows'},
-    {id: 'dashboard', name: s.dashboardOpen ? 'Hide dashboard' : 'Show dashboard', description: 'The round, stats, library and settings'},
+    {id: 'dashboard', name: s.dashboardOpen ? 'Hide menu' : 'Show menu', description: 'Playlists, library, stats and settings'},
+    {
+      id: 'time',
+      name: s.timeShown ? 'Hide the time' : 'Show the time',
+      description: 'How far into this episode you are, with the bar to jump within it',
+      unavailable: playback,
+    },
+    {id: 'round', name: s.roundShown ? 'Hide the round' : 'Show the round', description: 'Where you are in the round and what comes next'},
     {id: 'minimize', name: 'Minimize window', description: 'Send shows to the taskbar'},
     {id: 'maximize', name: s.maximized ? 'Restore window size' : 'Maximize window', description: 'Resize the window'},
     {id: 'close', name: 'Close shows', description: 'Quit the app'},
@@ -102,8 +114,10 @@ export function paletteCommands(s: CommandState): Command[] {
       description: 'Switch playlists; it resumes where it was left',
     });
   }
-  s.round.forEach((entry, index) => {
-    if (index === s.pos) return;
+  // By name: the round's own order would tell what comes next.
+  const others = s.round.filter((_, index) => index !== s.pos);
+  others.sort((a, b) => a.show_name.localeCompare(b.show_name, undefined, {sensitivity: 'base'}));
+  others.forEach((entry) => {
     commands.push({
       id: `show:${entry.show_id}`,
       name: `Play ${entry.show_name}`,

@@ -1387,7 +1387,7 @@ button.gb.toggle-view-btn {
 }
 
 .mini-scrub-container {
-  gap: 0;
+  gap: 8px;
   min-width: 0;
 }
 
