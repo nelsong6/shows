@@ -214,6 +214,33 @@ impl Default for LeaveCap {
     }
 }
 
+/// Where a library that is worked on in memory is kept: the service's Postgres. It is asked at the start
+/// and the end of each turn ([`Replica::turn`]).
+pub trait Keeper: Send {
+    /// Let nobody else change the library until `end`, and bring `db` to what is kept.
+    fn begin(&mut self, db: &mut Connection) -> Result<(), String>;
+    /// Keep what changed in `db` since `begin`, or with `keep` false take it back. When this fails nothing of
+    /// it is kept, and the next `begin` puts `db` right.
+    fn end(&mut self, db: &mut Connection, keep: bool) -> Result<(), String>;
+}
+
+/// Whose turn it is: one thread's at a time.
+#[derive(Default)]
+struct Turns {
+    keeper: Mutex<Option<Box<dyn Keeper>>>,
+    /// Who has it, and since when.
+    holder: Mutex<Option<(std::thread::ThreadId, std::time::Instant)>>,
+}
+
+/// Gives the turn back, also when what was done in it panics.
+struct Held<'a>(&'a Turns);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.holder) = None;
+    }
+}
+
 pub struct Replica {
     /// Where the library is asked for when a service holds it; `None` for the
     /// file at `path`, which the service itself opens.
@@ -222,6 +249,7 @@ pub struct Replica {
     offline: Mutex<Option<Arc<Replica>>>,
     path: String,
     leave_cap: Mutex<LeaveCap>,
+    turns: Turns,
     /// How a connection is opened: read-write normally, read-only for a
     /// snapshot ([`Replica::open_read_only`]).
     flags: OpenFlags,
@@ -308,6 +336,50 @@ impl Replica {
             Err(e) => replica.record_failure(&e),
         }
         replica
+    }
+
+    /// The library `keeper` keeps, worked on in memory.
+    pub fn kept(keeper: Box<dyn Keeper>) -> DbResult<Replica> {
+        let flags = OpenFlags::default();
+        let mut replica = Replica::unconnected(":memory:", flags);
+        replica.turns.keeper = Mutex::new(Some(keeper));
+        replica.install(open_connection(":memory:", flags)?);
+        replica.turn(|| Ok(()), refused)?;
+        Ok(replica)
+    }
+
+    /// Do `work` with nobody else at the library: all of it is kept, or, when it fails, nothing. Calls
+    /// within it are part of it. `say` makes its error of why the library couldn't be read or kept.
+    pub fn turn<T, E>(
+        &self,
+        work: impl FnOnce() -> Result<T, E>,
+        say: impl Fn(String) -> E,
+    ) -> Result<T, E> {
+        let me = std::thread::current().id();
+        if lock(&self.turns.holder).is_some_and(|(holder, _)| holder == me) {
+            return work();
+        }
+        let mut keeper = lock(&self.turns.keeper);
+        *lock(&self.turns.holder) = Some((me, std::time::Instant::now()));
+        let _held = Held(&self.turns);
+        let mut with = |step: &dyn Fn(&mut Box<dyn Keeper>, &mut Connection) -> Result<(), String>| {
+            let mut connection = lock(&self.connection);
+            match (keeper.as_mut(), connection.as_mut()) {
+                (Some(keeper), Some(db)) => step(keeper, db),
+                _ => Ok(()),
+            }
+        };
+        with(&|k, db| k.begin(db)).map_err(&say)?;
+        let done = work();
+        let ended = with(&|k, db| k.end(db, done.is_ok()));
+        let done = done?;
+        ended.map_err(say)?;
+        Ok(done)
+    }
+
+    /// How long the turn that is going on has taken.
+    pub fn turn_time(&self) -> std::time::Duration {
+        lock(&self.turns.holder).map_or(std::time::Duration::ZERO, |(_, since)| since.elapsed())
     }
 
     /// Open a snapshot of the database read-only: nothing is written to it,
@@ -407,6 +479,7 @@ impl Replica {
             offline: Mutex::new(None),
             path: path.to_string(),
             leave_cap: Mutex::new(LeaveCap::default()),
+            turns: Turns::default(),
             flags,
             connection: Mutex::new(None),
             reachable: AtomicBool::new(false),
@@ -451,6 +524,13 @@ impl Replica {
     /// reconnects. `op` may run twice: its uncommitted work rolled back with
     /// the failed connection.
     fn with_conn<T>(&self, mut op: impl FnMut(&mut Connection) -> DbResult<T>) -> DbResult<T> {
+        if self.path == ":memory:" {
+            // Nothing to connect to anew.
+            return self.turn(
+                || op(lock(&self.connection).as_mut().ok_or_else(unreachable_error)?),
+                refused,
+            );
+        }
         let mut connection = lock(&self.connection);
         let conn = connection.as_mut().ok_or_else(unreachable_error)?;
         let error = match op(conn) {
@@ -1434,7 +1514,8 @@ impl Replica {
                 )?;
             }
             tx.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                "INSERT INTO meta(key, value) VALUES(?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![format!("queue_updated:{playlist}"), updated_at],
             )?;
             tx.commit()

@@ -10,9 +10,13 @@ shows-core = { version = "0.1.0", path = "../core" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 chrono = "0.4.44"
 log = "0.4.30"
+postgres = "0.19"
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -7,14 +7,17 @@
 //! - `POST /marks`: what a device that keeps its own marks (the phone) watched, if
 //!   home is still as that device left it, or as its person chose.
 //! - `GET /library`: a whole copy of the library, for the phone's rounds away from home.
-//! - `GET /health`: whether the library can be read; the only one with no sign-in.
+//! - `GET /health`, the program works, and `GET /ready`, the library can be read: the two with no sign-in.
 //!
 //! A place is written only for the current leader, whichever way it arrives, and
-//! the check and the write happen under one lock. Nothing else opens the
-//! database, so there is no other lock to be left behind.
+//! the check and the write happen in one turn at the library. That holds between two copies of
+//! the service too, a release and the one before it ([`kept`]).
+
+pub mod db;
+pub mod kept;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Json, State};
@@ -34,6 +37,9 @@ use tokio::sync::watch;
 /// How long an answer to `/now` waits for a change: under the time a device
 /// gives a request, so a lost connection is noticed about as fast.
 const HOLD: Duration = Duration::from_secs(5);
+
+/// No turn takes this long: each statement to Postgres ends after half a minute.
+const STUCK: Duration = Duration::from_secs(180);
 
 /// Names the device a request comes from, or says why it is refused.
 pub type SignIn = Box<dyn Fn(&HeaderMap) -> Result<String, String> + Send + Sync>;
@@ -99,8 +105,8 @@ pub enum Marked {
 }
 
 pub struct Shows {
+    /// The library, and who leads. What a request does with them is one turn ([`Replica::turn`]).
     db: Replica,
-    lead: Mutex<Leadership>,
     now: watch::Sender<Now>,
     sign_in: SignIn,
 }
@@ -111,11 +117,14 @@ fn millis() -> i64 {
 
 impl Shows {
     pub fn new(db: Replica, sign_in: SignIn) -> Result<Arc<Shows>, String> {
-        let mut lead = db.leadership().map_err(|e| e.to_string())?;
-        lead.service_started(millis());
+        let started = || {
+            let mut lead = db.leadership().map_err(|e| e.to_string())?;
+            lead.service_started(millis());
+            db.save_leadership(&lead).map_err(|e| e.to_string())
+        };
+        db.turn(started, |why| why)?;
         let shows = Arc::new(Shows {
             db,
-            lead: Mutex::new(lead),
             now: watch::Sender::new(Now::default()),
             sign_in,
         });
@@ -123,26 +132,34 @@ impl Shows {
         Ok(shows)
     }
 
-    fn lead(&self) -> MutexGuard<'_, Leadership> {
-        self.lead.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lead(&self) -> Result<Leadership, String> {
+        self.db.leadership().map_err(|e| e.to_string())
+    }
+
+    /// One request's work, or one look: all of it is kept, or nothing.
+    fn turn<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.db.turn(work, |why| why)
     }
 
     /// What devices are told of `lead`.
-    fn seen(&self, lead: &Leadership) -> Now {
+    fn seen(&self, lead: &Leadership) -> Result<Now, String> {
         let live = lead.leader().filter(|l| millis() - l.seen_at <= LEASE_MS);
-        Now {
+        Ok(Now {
             leader: live.map(|l| l.device.clone()),
             term: lead.term(),
             playing: live.is_some_and(|l| l.playing),
             place: lead.place().cloned(),
             version: lead.version(),
-            revision: self.db.revision().unwrap_or_default(),
-        }
+            revision: self.db.revision().map_err(|e| e.to_string())?,
+        })
     }
 
-    /// Tell every device, if anything it can see has changed.
+    /// Tell every device, if anything it can see has changed. While the library can't be read they keep
+    /// what they were told.
     fn publish(&self) {
-        let now = self.seen(&self.lead());
+        let Ok(now) = self.turn(|| self.seen(&self.lead()?)) else {
+            return;
+        };
         self.now.send_if_modified(|seen| {
             let changed = *seen != now;
             *seen = now;
@@ -154,7 +171,7 @@ impl Shows {
         if !PLACE_CALLS.contains(&call.call.as_str()) {
             return calls::answer(&self.db, &call.call, call.args);
         }
-        let mut lead = self.lead();
+        let mut lead = self.lead()?;
         let leads = lead
             .leader()
             .is_some_and(|l| l.device == device && l.term == call.term);
@@ -194,8 +211,7 @@ impl Shows {
     }
 
     fn ask(&self, device: &str, ask: Lead) -> Result<Value, String> {
-        let mut lead = self.lead();
-        // Worked out on a copy, so a write that fails leaves both as they were.
+        let lead = self.lead()?;
         let mut next = lead.clone();
         let answer = match ask {
             Lead::Open => serde_json::to_value(next.open(device, millis())),
@@ -228,17 +244,16 @@ impl Shows {
                 next.leader().map_or("nobody", |l| &l.device)
             );
         }
-        *lead = next;
         Ok(answer)
     }
 }
 
 impl Shows {
-    /// Write a device's own marks, all under the one lock, so home can't move
+    /// Write a device's own marks, all in the one turn, so home can't move
     /// between the check and the writing. Everything written is safe to write
     /// again, so a device that never heard the answer sends the same once more.
     fn marks(&self, device: &str, marks: Marks) -> Result<Value, String> {
-        let mut lead = self.lead();
+        let lead = self.lead()?;
         let mut next = lead.clone();
         let lands = match marks.by {
             By::Term { term } => next
@@ -255,7 +270,7 @@ impl Shows {
             }
         };
         if !lands {
-            let now = self.seen(&lead);
+            let now = self.seen(&lead)?;
             return serde_json::to_value(Marked::MovedOn { now }).map_err(|e| e.to_string());
         }
         let keeps_spot = matches!(marks.by, By::AddWatched);
@@ -291,7 +306,6 @@ impl Shows {
             report.stopped
         );
         let version = next.version();
-        *lead = next;
         serde_json::to_value(Marked::Added { version }).map_err(|e| e.to_string())
     }
 }
@@ -312,7 +326,7 @@ async fn signed_in(
 ) -> Response {
     let done = tokio::task::spawn_blocking(move || {
         let device = (shows.sign_in)(&headers)?;
-        let reply = match work(&shows, &device) {
+        let reply = match shows.turn(|| work(&shows, &device)) {
             Ok(value) => Reply::Value(value),
             Err(why) => {
                 log::warn!("refused {device}: {why}");
@@ -353,8 +367,18 @@ async fn now(
     Json(Reply::Value(value)).into_response()
 }
 
+/// The program itself: it isn't stuck. While Postgres is away it is well.
 async fn health(State(shows): State<Arc<Shows>>) -> Response {
-    match tokio::task::spawn_blocking(move || shows.db.revision()).await {
+    if shows.db.turn_time() < STUCK {
+        "ok".into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "stuck").into_response()
+    }
+}
+
+/// Whether the library can be read and written now.
+async fn ready(State(shows): State<Arc<Shows>>) -> Response {
+    match tokio::task::spawn_blocking(move || shows.turn(|| shows.lead())).await {
         Ok(Ok(_)) => "ok".into_response(),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "the library can't be read").into_response(),
     }
@@ -405,6 +429,7 @@ pub fn routes(shows: Arc<Shows>) -> axum::Router {
     });
     axum::Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/now", post(now))
         .route(
             "/call",
