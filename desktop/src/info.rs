@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(facts["repo"], "nelsong6/shows");
         assert_eq!(
             facts["repo_url"],
-            "https://forgejo.romaine.life/nelsong6/shows"
+            "https://git.home.romaine.life/nelsong6/shows"
         );
         assert_eq!(facts["version"], "v0.1.9");
         assert_eq!(facts["built_unix"], 1763300000);

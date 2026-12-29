@@ -293,7 +293,7 @@ it, so a path missing from LV3 shows in the log.
 
 ## Trip: rounds on the phone
 
-The phone ([nelsong6/shows-phone](https://forgejo.romaine.life/nelsong6/shows-phone)) plays
+The phone ([nelsong6/shows-phone](https://git.home.romaine.life/nelsong6/shows-phone)) plays
 shows away from home, where it can't reach the database. This section is a change to O5
 and to AGENTS.md's "no local database replica" rule: the phone carries a read-only
 snapshot of the database and plays its rounds from that, and nothing it does goes home
